@@ -19,12 +19,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -46,7 +46,7 @@ daemon:
 sessions:
   agentproxy run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
   agentproxy spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
-  agentproxy attach [--passive] [--replay BYTES] NAME                   attach (Ctrl-\ detaches)
+  agentproxy attach [--passive] [--replay BYTES] [--sock P] NAME                 attach (Ctrl-\ detaches)
   agentproxy ls [--json]
   agentproxy send NAME [--submit] [--keys enter,esc] [TEXT...]
   agentproxy text NAME [--lines 50]
@@ -298,13 +298,9 @@ func ensureDaemon(serveArgs []string) error {
 		return err
 	}
 	defer lf.Close()
-	cmd := exec.Command(selfPath(), append([]string{"serve"}, serveArgs...)...)
-	cmd.Stdout, cmd.Stderr = lf, lf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(append([]string{"serve"}, serveArgs...), lf); err != nil {
 		return err
 	}
-	_ = cmd.Process.Release()
 	for i := 0; i < 50; i++ {
 		time.Sleep(100 * time.Millisecond)
 		if c.alive() {
@@ -472,7 +468,11 @@ func cmdAttach(args []string) error {
 	replay := fs.Int("replay", 64*1024, "scrollback bytes to replay")
 	noDetach := fs.Bool("no-detach-key", false, "pass Ctrl-\\ through to the program")
 	osc := fs.Bool("osc-status", false, "emit OSC 7501 status (auto inside herdr-core)")
+	sock := fs.String("sock", "", "daemon socket (default $AGENTPROXY_SOCK or ~/.agentproxy/agentproxy.sock)")
 	_ = fs.Parse(args)
+	if *sock != "" {
+		os.Setenv("AGENTPROXY_SOCK", *sock)
+	}
 	if fs.NArg() != 1 {
 		return errors.New("usage: agentproxy attach NAME")
 	}
@@ -510,7 +510,10 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 		}
 	}
 	rep := newStatusReporter(name, selfPath(), osc)
-	finish := func(msg string, code int) {
+	// exitMu makes the first exit win: after a detach closes the WebSocket,
+	// the output loop must not exit first with "connection closed".
+	var exitMu sync.Mutex
+	exitLocked := func(msg string, code int) {
 		restore()
 		rep.release()
 		if msg != "" {
@@ -518,23 +521,24 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 		}
 		os.Exit(code)
 	}
+	finish := func(msg string, code int) {
+		exitMu.Lock()
+		exitLocked(msg, code)
+	}
 
 	if tty && !passive {
-		winch := make(chan os.Signal, 1)
-		signal.Notify(winch, syscall.SIGWINCH)
-		go func() {
-			for range winch {
-				if c, r, err := pty.GetSize(os.Stdout); err == nil {
-					b, _ := json.Marshal(map[string]any{"type": "resize", "cols": c, "rows": r})
-					_ = wc.WriteText(b)
-				}
+		watchResize(func() {
+			if c, r, err := pty.GetSize(os.Stdout); err == nil {
+				b, _ := json.Marshal(map[string]any{"type": "resize", "cols": c, "rows": r})
+				_ = wc.WriteText(b)
 			}
-		}()
+		})
 	}
 	go func() {
+		in := pty.InputReader(os.Stdin)
 		buf := make([]byte, 4096)
 		for {
-			n, err := os.Stdin.Read(buf)
+			n, err := in.Read(buf)
 			if n > 0 {
 				data := buf[:n]
 				if detachKey && tty {
@@ -542,8 +546,9 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 						if i > 0 {
 							_ = wc.WriteBinary(append([]byte(nil), data[:i]...))
 						}
+						exitMu.Lock()
 						wc.Close(1000, "detach")
-						finish("detached from "+name+" (still running)", 0)
+						exitLocked("detached from "+name+" (still running)", 0)
 					}
 				}
 				if wc.WriteBinary(append([]byte(nil), data...)) != nil {
@@ -554,8 +559,9 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 				if !tty { // stdin EOF on a pipe: keep viewing
 					return
 				}
+				exitMu.Lock()
 				wc.Close(1000, "")
-				finish("", 0)
+				exitLocked("", 0)
 			}
 		}
 	}()

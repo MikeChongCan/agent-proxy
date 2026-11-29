@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,6 +166,9 @@ func viewerCmd(self string) string {
 func attachArgv(cmd, name string) []string {
 	argv := []string{cmd, "attach", name}
 	if os.Getenv("AGENTPROXY_SOCK") != "" || os.Getenv("AGENTPROXY_HOME") != "" {
+		if runtime.GOOS == "windows" { // no env(1) there
+			return []string{cmd, "attach", "--sock", sockPath(), name}
+		}
 		argv = append([]string{"env", "AGENTPROXY_SOCK=" + sockPath()}, argv...)
 	}
 	return argv

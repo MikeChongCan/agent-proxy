@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +75,7 @@ func readUntil(t *testing.T, c *ws.Conn, want string, d time.Duration) string {
 }
 
 func TestTwoClientsShareOneSession(t *testing.T) {
+	needUnixShell(t)
 	m, srv := newTestServer(t)
 	s, err := m.Spawn(SpawnOpts{Name: "sh", Cmd: []string{"bash", "--norc", "--noprofile", "-i"}, Env: map[string]string{"PS1": "$ "}})
 	if err != nil {
@@ -102,6 +105,7 @@ func TestTwoClientsShareOneSession(t *testing.T) {
 }
 
 func TestHTTPInputTextWaitAndAuth(t *testing.T) {
+	needUnixShell(t)
 	m, srv := newTestServer(t)
 	if _, err := m.Spawn(SpawnOpts{Name: "w", Cmd: []string{"bash", "--norc", "--noprofile", "-i"}}); err != nil {
 		t.Fatal(err)
@@ -142,6 +146,7 @@ func TestHTTPInputTextWaitAndAuth(t *testing.T) {
 }
 
 func TestOSCStatusAndExit(t *testing.T) {
+	needUnixShell(t)
 	m, srv := newTestServer(t)
 	s, err := m.Spawn(SpawnOpts{Name: "osc", Cmd: []string{"sh", "-c", `printf '\033]7501;state=blocked:app=demo\033\\'; sleep 1; exit 3`}})
 	if err != nil {
@@ -178,6 +183,7 @@ func TestOSCStatusAndExit(t *testing.T) {
 }
 
 func TestRexUplink(t *testing.T) {
+	needUnixShell(t)
 	m := NewManager(Config{Scrollback: 1 << 20, IdleAfter: time.Second, Mirror: "none"})
 	msgs := make(chan map[string]any, 1000)
 	var rex *ws.Conn
@@ -323,6 +329,9 @@ func TestHCMirrorUsesAbsolutePathAndPassesSocket(t *testing.T) {
 	}
 	got := strings.Join((*calls)[0], " ")
 	want := "hc run --bg --name rev env AGENTPROXY_SOCK=/tmp/aph/agentproxy.sock /bin/ap attach rev"
+	if runtime.GOOS == "windows" {
+		want = "hc run --bg --name rev /bin/ap attach --sock " + filepath.Join("/tmp/aph", "agentproxy.sock") + " rev"
+	}
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
@@ -350,5 +359,13 @@ func TestChildEnvDropsParentSessionMarkers(t *testing.T) {
 	}
 	if !strings.Contains(env, "KEEP_ME=yes") {
 		t.Error("KEEP_ME dropped")
+	}
+}
+
+// needUnixShell skips tests that drive bash or sh on a unix PTY.
+func needUnixShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a unix shell; see TestWindowsConPTY")
 	}
 }

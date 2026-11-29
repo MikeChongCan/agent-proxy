@@ -5,15 +5,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/MikeChongCan/agent-proxy/internal/pty"
 )
 
 // ---------- ring buffer (scrollback) ----------
@@ -107,8 +104,7 @@ type Session struct {
 	Created                      time.Time
 
 	mgr  *Manager
-	ptmx *os.File
-	cmd  *exec.Cmd
+	proc *ptyProc
 	wmu  sync.Mutex
 
 	mu         sync.Mutex
@@ -133,10 +129,7 @@ func (s *Session) Info() *SessionInfo {
 }
 
 func (s *Session) infoLocked() *SessionInfo {
-	pid := 0
-	if s.cmd.Process != nil {
-		pid = s.cmd.Process.Pid
-	}
+	pid := s.proc.Pid()
 	return &SessionInfo{
 		ID: s.ID, Name: s.Name, Agent: s.Agent, Cmd: s.Cmd, Cwd: s.Cwd, PID: pid, Origin: s.Origin,
 		Created: s.Created, Status: s.status, Exited: s.exited, ExitCode: s.exitCode,
@@ -152,7 +145,7 @@ func (s *Session) readLoop() {
 	defer close(s.readDone)
 	buf := make([]byte, 32*1024)
 	for {
-		n, err := s.ptmx.Read(buf)
+		n, err := s.proc.Read(buf)
 		if n > 0 {
 			data := make([]byte, n)
 			copy(data, buf[:n])
@@ -273,7 +266,7 @@ func (s *Session) Write(p []byte) error {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, err := s.ptmx.Write(p)
+	_, err := s.proc.Write(p)
 	return err
 }
 
@@ -317,22 +310,13 @@ func (s *Session) Resize(cols, rows uint16, nudge bool) error {
 	s.mu.Unlock()
 	if same && nudge && rows > 2 {
 		// force a SIGWINCH so full-screen TUIs redraw for the new viewer
-		_ = pty.SetSize(s.ptmx, cols, rows-1)
+		_ = s.proc.Resize(cols, rows-1)
 		time.Sleep(30 * time.Millisecond)
 	}
-	return pty.SetSize(s.ptmx, cols, rows)
+	return s.proc.Resize(cols, rows)
 }
 
-func (s *Session) Signal(sig syscall.Signal) error {
-	if s.cmd.Process == nil {
-		return errors.New("no process")
-	}
-	// negative pid = whole process group (child is a session leader)
-	if err := syscall.Kill(-s.cmd.Process.Pid, sig); err != nil {
-		return s.cmd.Process.Signal(sig)
-	}
-	return nil
-}
+func (s *Session) Signal(sig syscall.Signal) error { return s.proc.Signal(sig) }
 
 func (s *Session) Kill() {
 	_ = s.Signal(syscall.SIGHUP)
@@ -347,20 +331,7 @@ func (s *Session) Kill() {
 }
 
 func (s *Session) waitLoop() {
-	err := s.cmd.Wait()
-	code := 0
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-				code = 128 + int(ws.Signal())
-			} else {
-				code = ee.ExitCode()
-			}
-		} else {
-			code = -1
-		}
-	}
+	code := s.proc.Wait()
 	select {
 	case <-s.readDone:
 	case <-time.After(2 * time.Second):
@@ -375,7 +346,7 @@ func (s *Session) waitLoop() {
 	}
 	info := s.infoLocked()
 	s.mu.Unlock()
-	_ = s.ptmx.Close()
+	_ = s.proc.Close()
 	close(s.done)
 	log.Printf("session %s (%s) exited code=%d", s.Name, s.ID, code)
 	s.mgr.emit(Event{Type: "session.exited", Session: info})
@@ -475,11 +446,7 @@ func (m *Manager) nameTakenLocked(name string) bool {
 
 func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 	if len(o.Cmd) == 0 {
-		sh := os.Getenv("SHELL")
-		if sh == "" {
-			sh = "/bin/sh"
-		}
-		o.Cmd = []string{sh, "-l"}
+		o.Cmd = defaultShell()
 	}
 	if o.Cols == 0 || o.Rows == 0 {
 		o.Cols, o.Rows = 120, 40
@@ -508,17 +475,14 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 		return nil, fmt.Errorf("invalid session name %q", o.Name)
 	}
 	id := "s" + randHex(5)
-	cmd := exec.Command(o.Cmd[0], o.Cmd[1:]...)
-	cmd.Dir = cwd
-	cmd.Env = childEnv(o, id)
-	ptmx, err := pty.Start(cmd, o.Cols, o.Rows)
+	proc, err := startProc(o.Cmd, cwd, childEnv(o, id), o.Cols, o.Rows)
 	if err != nil {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("start %v: %w", o.Cmd, err)
 	}
 	s := &Session{
 		ID: id, Name: o.Name, Agent: agent, Cwd: cwd, Origin: o.Origin, Cmd: o.Cmd, Created: time.Now(),
-		mgr: m, ptmx: ptmx, cmd: cmd, ring: newRing(m.cfg.Scrollback), subs: map[*sub]struct{}{},
+		mgr: m, proc: proc, ring: newRing(m.cfg.Scrollback), subs: map[*sub]struct{}{},
 		cols: o.Cols, rows: o.Rows, lastOut: time.Now(), status: "working",
 		readDone: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -528,7 +492,7 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 
 	go s.readLoop()
 	go s.waitLoop()
-	log.Printf("session %s (%s) started: %v pid=%d origin=%s", s.Name, id, o.Cmd, cmd.Process.Pid, o.Origin)
+	log.Printf("session %s (%s) started: %v pid=%d origin=%s", s.Name, id, o.Cmd, proc.Pid(), o.Origin)
 	m.emit(Event{Type: "session.created", Session: s.Info()})
 
 	mirror := o.Mirror

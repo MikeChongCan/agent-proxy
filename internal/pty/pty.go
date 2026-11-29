@@ -5,6 +5,7 @@
 package pty
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
@@ -114,3 +115,6 @@ func MakeRaw(f *os.File) (func(), error) {
 	}
 	return func() { _ = setTermios(f, old) }, nil
 }
+
+// InputReader returns a reader for terminal input (f itself on unix).
+func InputReader(f *os.File) io.Reader { return f }
