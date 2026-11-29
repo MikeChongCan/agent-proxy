@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -233,6 +234,25 @@ func (s *Session) onOutput(data []byte) {
 	s.mgr.tap(TapMsg{ID: s.ID, Offset: off, Data: data})
 }
 
+// absNoClean makes a relative path absolute against the working directory.
+// On Unix it does not Clean the result, so ".." follows symlinks the way the
+// OS does. On Windows, filepath.Abs handles "\\work" and "C:work".
+func absNoClean(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if a, err := filepath.Abs(p); err == nil {
+			return a
+		}
+		return p
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd + string(filepath.Separator) + p
+	}
+	return p
+}
+
 // oscTailMax caps the bytes kept between reads for an unfinished sequence.
 const oscTailMax = 4096
 
@@ -285,7 +305,9 @@ func (s *Session) scanOSCLocked(data []byte) {
 			}
 		}
 		if next < 0 { // no terminator yet
-			if len(b)-j <= oscTailMax {
+			// the payload limit is oscTailMax, as in the viewer; the tail also
+			// holds "ESC ]" and maybe the ESC of a split "ESC \\"
+			if len(b)-j <= oscTailMax+3 {
 				s.oscTail = append([]byte(nil), b[j:]...)
 			}
 			return
@@ -798,13 +820,8 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 		cwd, _ = os.UserHomeDir()
 	}
 	// The child resolves a relative cwd against the daemon's; store that
-	// absolute path, so every host view starts in the same directory. No
-	// lexical Clean: ".." must follow symlinks the way the OS does.
-	if cwd != "" && !filepath.IsAbs(cwd) {
-		if wd, err := os.Getwd(); err == nil {
-			cwd = wd + string(filepath.Separator) + cwd
-		}
-	}
+	// absolute path, so every host view starts in the same directory.
+	cwd = absNoClean(cwd)
 	agent := filepath.Base(o.Cmd[0])
 
 	m.mu.Lock()

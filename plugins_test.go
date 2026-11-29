@@ -1717,3 +1717,20 @@ func TestOpenRexProbeErrors(t *testing.T) {
 		t.Fatalf("null probe reply not returned: %v", r)
 	}
 }
+
+// S26 (round 3): a payload at the limit is accepted even when its BEL comes
+// in the next read, as in the viewer.
+func TestScannerRecordAtLimitSplitTerminator(t *testing.T) {
+	m := newFakeManager(t)
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "scan"})
+	head := "7501;state=blocked:app=abcd:msg=" // msg length is a multiple of 4
+	p := head + strings.Repeat("A", oscTailMax-len(head)-4) + "QUE="
+	if len(p) != oscTailMax {
+		t.Fatalf("payload %d", len(p))
+	}
+	s.onOutput([]byte("\x1b]" + p))
+	s.onOutput([]byte("\x07"))
+	if st, _, _ := statusOf(s); st != "blocked" {
+		t.Fatal("payload at the limit with a split terminator was dropped")
+	}
+}

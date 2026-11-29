@@ -411,12 +411,9 @@ func cmdRun(args []string, attach bool) error {
 	}
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
-	} else if p := expandHome(*cwd); !filepath.IsAbs(p) {
-		// relative to the caller, not to the daemon's working directory; no
-		// lexical Clean, so ".." follows symlinks the way the OS does
-		if wd, err := os.Getwd(); err == nil {
-			*cwd = wd + string(filepath.Separator) + p
-		}
+	} else {
+		// relative to the caller, not to the daemon's working directory
+		*cwd = absNoClean(expandHome(*cwd))
 	}
 	if err := ensureDaemon(nil); err != nil {
 		return err
