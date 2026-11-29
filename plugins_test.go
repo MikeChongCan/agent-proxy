@@ -1613,6 +1613,8 @@ func TestJSONInputReplyOrInvalidNoOwnership(t *testing.T) {
 	b := dialAttach(t, srv, "json", "&cols=80&rows=24")
 	readMsgs(t, b, 2)
 	waitFor(t, "B owns", func() bool { return fp.curSize() == "80x24" })
+	runtime.GC() // a GC here must not close b's connection (it did once in CI)
+	time.Sleep(50 * time.Millisecond)
 	cpr := base64.StdEncoding.EncodeToString([]byte("\x1b[5;1R"))
 	for _, msg := range []string{
 		`{"type":"input","data_b64":"!!!"}`,
