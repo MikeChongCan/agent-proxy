@@ -1,6 +1,6 @@
 # Design: agentproxy as an hc and Rex plugin
 
-Issue: #1. Revision 2 (after sol-loop round 1: Sol S1–S12, agy G1–G15). Platforms: macOS, Linux; hc
+Issue: #1. Revision 3 (after sol-loop rounds 1–2: Sol S1–S16, agy G1–G15). Platforms: macOS, Linux; hc
 parts also on Windows.
 
 ## 1. Problem
@@ -43,8 +43,9 @@ agentproxy owns the process, PTY, scrollback, input, size and status. Hosts own 
 session. This is the current behavior. A test now locks it in.
 
 ### 3.2 Bind by session ID (D6)
-- Generated viewer commands are `<abs agentproxy> attach [--sock P] <id>`. `--sock` is passed only when the
-  socket is not the default. The `env` wrapper is removed, so `agentproxy` stays the first word for herdr.
+- Generated viewer and resume commands are always `<abs agentproxy> attach --sock <daemon's effective socket> <id>`,
+  so a host's own `AGENTPROXY_SOCK`/`AGENTPROXY_HOME` cannot point the viewer at another daemon. The `env`
+  wrapper is removed, so `agentproxy` stays the first word for herdr.
 - Names shaped like an ID (`^s[0-9a-f]{10}$`) are rejected, so a name can never capture an ID lookup.
 - `attachSession` sets the reporter's session to `hello.session.id`. `cmdRun`, `cmdPick`, `cmdHerdrOpen`,
   `herdrOpen`, `hcOpen`, `rexOpen` and the Rex plugin pass IDs. Names are only for display.
@@ -63,8 +64,9 @@ Canonical live states: `idle | working | blocked`, plus `source: heuristic | osc
 keeps `exited` at the end. That is not a breaking change.
 
 Daemon:
-- **Scanner (D11).** Keep the tail from the last `ESC ]` that has no terminator, not the last `ESC`, with a
-  4 KiB cap. Accept both BEL and `ESC \`.
+- **Scanner (D11).** Keep the tail from the last `ESC ]` that has no terminator, or a lone `ESC` that is
+  the final byte (so a split between `ESC` and `]` or between `ESC` and `\` both survive), with a 4 KiB cap.
+  Accept both BEL and `ESC \`.
 - **Mapping.** `normalizeState(v) (state, ok)`:
   - working / busy / running → `working`
   - blocked / needs_input / waiting / needs-you / error → `blocked` (the user must look)
@@ -76,16 +78,21 @@ Daemon:
 - **Status events.** Subscriber status events carry `{status, source}`. `setStatusLocked` also notifies
   when only `source` changes.
 - **Attach snapshot.** Under one lock, `Attach` captures the replay bytes, status, source and lastOSC, and
-  subscribes. The WebSocket then sends, in order: the `hello` message (session info only), the replay
-  binary, **one `snapshot` text message `{status, source, osc}`**, then live data and events. Live bytes
-  queued after subscribe therefore always come after the snapshot. Injecting the snapshot OSC right after
-  the replay can split an escape sequence that is open at the replay boundary. That is a known best-effort
-  limit: the client sends the OSC only when the replay does not end inside an open `ESC` sequence (a simple
-  scan of the last 64 bytes).
+  subscribes. The WebSocket then sends, in order: `hello` (session info), the replay binary, then the
+  **initial `status` message, extended with `source` and `osc`**, then live data and events. Live bytes
+  queued after subscribe always come after it. This is the message order the server already uses, so mixed
+  versions work: an old client ignores the new fields, and a new client treats a missing `source` as
+  `heuristic`.
+- **Status events and bytes share one queue** per subscriber, so a status event is delivered in order with
+  the PTY bytes around it (today they are separate channels).
 
 Attach client (reporter). OSC is on when `HC_TERMINAL_ID` **or** `REX_BLOCK` is set (D2). herdr reporting is
 on when `HERDR_PANE_ID` is set.
-- On `snapshot`:
+- **Safe boundary.** The client runs a minimal escape-sequence state machine over every byte it writes to
+  stdout (ground, ESC, CSI, OSC, DCS/SOS/PM/APC, string-terminator). It writes a synthetic OSC only in the
+  ground state. Otherwise it holds the OSC (keeping only the newest one) and writes it as soon as the stream
+  returns to ground. This covers the replay boundary and live updates during long sequences.
+- On the initial `status`:
   - `source=osc` with osc: write that raw payload once, so the host sees the child's rich record (D3).
   - `source=heuristic`: write `state=<s>:app=<agent>`.
 - On a live `status`:
@@ -121,8 +128,9 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   stored size is applied **before** its input is written.
 - A resize from a non-owner is only stored.
 - Every subscriber removal (`Detach` and overflow `dropLocked`) re-elects the owner.
-- A `sizeMu` serializes election and `SetSize` and the redraw nudge, so a stale resize cannot land after a
-  handoff. Nothing is applied after exit.
+- A `sizeMu` serializes election, `SetSize`, the redraw nudge **and the input write that caused the
+  election**, so A's input cannot land at B's size and a stale resize cannot land after a handoff. Nothing is
+  applied after exit.
 - The HTTP `POST /resize` (API client, no subscriber) sets the size directly and does not change ownership.
 - The non-owner view shows output formatted for the owner's size. That is documented.
 
@@ -133,7 +141,8 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
 - `--in` is required. Exited sessions are rejected. The result is one entry per target: `{target, action:
   created|exists|focused, error?}`.
 - `herdr-open` becomes an alias for `open --in herdr`.
-- Spawn-time mirrors call the same code with `focus=false`. `open` uses `focus=true`.
+- Spawn-time mirrors call the same code with `focus=false`, except for the herdr plugin's own "new"
+  action (`--origin herdr-plugin`), which keeps focus as today. `open` uses `focus=true`.
 - One mutex per target serializes lookup and create in the daemon (mirror and `open` in the same process).
 - **hc.**
   1. Look up `hc ls --json --label agentproxy.session=<id>`. If it lists a live terminal, return `exists`.
@@ -141,13 +150,15 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   2. Otherwise run `hc run --bg --rm --no-parent --outlive-parent --cwd <session cwd> --name <hcName>
      --label agentproxy.session=<id> -- <attach argv>`.
   3. `hcName` = the session name. If `hc get <name>` shows a live terminal, use
-     `<name truncated to 20>-<id>` (at most 32 characters).
+     `<name truncated to 20>-<id>` (at most 32 characters). If `hc run` still fails with a name conflict
+     (another hc client won a race), retry once with `ap-<id>` (14 characters). Then report the error.
 - **Rex.**
-  1. Find the Rex session by label (default `agentproxy`).
-  2. Look in `rex window ls --json` for a block labeled `agentproxy:<id>`. If one exists and focus is on,
-     focus its window and return `focused`.
+  1. Find the Rex session by label **or full session ID** (`--rex-session`, default `agentproxy`).
+  2. Look in `rex window ls --json` for a block labeled `agentproxy:<id>`. It counts only if
+     `com.superlogical.terminal.process` shows a running child. A dead match is closed (`block.close`).
+     For a live match: with focus on, focus its window and return `focused`. With focus off, return `exists`.
   3. Otherwise call `session.new_window` with `window_label=<name>`, block label `agentproxy:<id>`, flavor
-     terminal shell, `shell: none`, the attach command, and `focus`.
+     terminal shell, `shell: none`, the attach command, the session's cwd, and `focus`.
   4. If the Rex session is missing, create it with the same layout (`session.create`), so no stray shell
      window is left.
 
@@ -162,9 +173,10 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   - `agentproxy-new`: pick claude, codex or shell, then `agentproxy spawn --mirror rex -- <cmd>`.
   - `agentproxy-kill`: pick a session, then `agentproxy kill <id>`.
 
-  Install it with one documented `dofile("…/agentproxy.lua")` line in `~/.config/rex/init.lua`. The
-  implementation verifies the Lua process API (`rex.exec`) with `rex do -e` before it writes the module. If
-  Lua cannot run a program and read its output, the module is left out and that is recorded.
+  Install it with one documented `dofile("…/agentproxy.lua")` line in `~/.config/rex/init.lua`. All three
+  actions are required. The implementation first verifies the Lua process and picker APIs (`rex.exec`,
+  `rex.ui.pick`) with `rex do -e`. Only if Rex 0.1.0-preview.25 cannot run a program and read its stdout
+  is the module cut from this PR. In that case, a follow-up issue is filed and the cut is stated in the PR.
 
 ## 4. Out of scope (declined, with reason)
 
@@ -182,8 +194,15 @@ Unit tests (CI on Linux, macOS and Windows; host CLIs are faked through `runCmd`
 - **Scanner:** BEL and ST terminators; ST split between reads; a record over 256 bytes across reads; an
   unknown state is ignored and sets no authority; `error` maps to `blocked`.
 - **Authority:** `source=osc` stays past 30 s of output; `lastOSC` is updated by a same-state `msg` change.
-- **Snapshot:** a status change that races attach (the snapshot carries the newest state, after the replay
-  bytes); an OSC older than the replay tail is still in the snapshot.
+- **Snapshot:** a status change that races attach (the initial status carries the newest state, after the
+  replay bytes); an OSC older than the replay tail is still in it; an old-style status without `source`
+  is treated as heuristic.
+- **Safe boundary:**
+  - A long OSC or DCS that spans the replay and live output delays the synthetic OSC until the sequence
+    ends.
+  - A heuristic update that arrives during a split sequence is also delayed.
+  - A status event is ordered with the bytes around it.
+- **Scanner splits:** between `ESC` and `]`, and between `ESC` and `\`.
 - **Reporter:** never `unknown`; `REX_BLOCK` enables OSC; no OSC on live `source=osc`; snapshot raw replay;
   herdr seq strictly increasing across report and release; every report carries the resume command; release
   on exit and on detach.
@@ -199,13 +218,17 @@ Unit tests (CI on Linux, macOS and Windows; host CLIs are faked through `runCmd`
   - A non-owner's CPR or focus reply does not take ownership.
   - The owner disconnects or overflows: ownership falls back.
   - A concurrent handoff and resize leave the size of the final owner.
+  - Two concurrent typists: each one's bytes are written at its own size.
 - **open:**
   - hc: a labeled live terminal gives `exists` with no `hc run`.
   - hc: a name clash gives `<name20>-<id>`, and a second `open` gives `exists`.
-  - hc: the `hc run` argv carries `--rm --no-parent --outlive-parent --cwd --label --`.
+  - hc: the `hc run` argv carries `--rm --no-parent --outlive-parent --cwd --label --` and `attach --sock`.
+  - hc: a conflict on both names gives a retry with `ap-<id>`.
   - Rex: an existing block label gives focus, not a new window.
   - Rex: a same-name window with another ID gives a new window.
-  - A mirror gets focus=false.
+  - Rex: a live match with focus=false gives `exists`; a dead match is closed and replaced.
+  - Rex: a configured full session ID is accepted; the cwd is passed.
+  - A mirror gets focus=false; a herdr-plugin spawn keeps focus.
   - An exited session is rejected.
   - `open` is refused on TCP and the uplink.
 - **Lifecycle:** closing a viewer leaves the child running.
