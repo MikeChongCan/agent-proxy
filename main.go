@@ -1,4 +1,4 @@
-// agentproxy: one daemon owns the PTYs of your terminal / coding-agent CLIs
+// agent-proxy: one daemon owns the PTYs of your terminal / coding-agent CLIs
 // (claude, codex, amp, shells...). herdr panes, herdr-core terminals, Rex and
 // the CLI all attach to the same live session and can all type into it.
 package main
@@ -37,27 +37,27 @@ import (
 var version = "0.1.0-dev"
 
 func usage() {
-	fmt.Fprint(os.Stderr, `agentproxy `+version+` — share live agent terminals between herdr, herdr-core, Rex and you
+	fmt.Fprint(os.Stderr, `agent-proxy `+version+` — share live agent terminals between herdr, herdr-core, Rex and you
 
 daemon:
-  agentproxy serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...]
-  agentproxy serve --daemon ...         start in background if not already running
+  agent-proxy serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...]
+  agent-proxy serve --daemon ...         start in background if not already running
 
 sessions:
-  agentproxy run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
-  agentproxy spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
-  agentproxy attach [--passive] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
-  agentproxy ls [--json]
-  agentproxy send NAME [--submit] [--keys enter,esc] [TEXT...]
-  agentproxy text NAME [--lines 50]
-  agentproxy wait NAME [--until idle|working|blocked|attention] [--timeout 10m]
-  agentproxy kill NAME | rm NAME
+  agent-proxy run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
+  agent-proxy spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
+  agent-proxy attach [--passive] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
+  agent-proxy ls [--json]
+  agent-proxy send NAME [--submit] [--keys enter,esc] [TEXT...]
+  agent-proxy text NAME [--lines 50]
+  agent-proxy wait NAME [--until idle|working|blocked|attention] [--timeout 10m]
+  agent-proxy kill NAME | rm NAME
 
 integration:
-  agentproxy open NAME|ID --in hc,rex,herdr   open a session in hosts (exists/focused if it is open)
-  agentproxy herdr-open NAME            same as: open NAME --in herdr
-  agentproxy pick [--herdr]             interactive picker (used by the herdr plugin popup)
-  agentproxy token                      print the HTTP API token (for Rex)
+  agent-proxy open NAME|ID --in hc,rex,herdr   open a session in hosts (exists/focused if it is open)
+  agent-proxy herdr-open NAME            same as: open NAME --in herdr
+  agent-proxy pick [--herdr]             interactive picker (used by the herdr plugin popup)
+  agent-proxy token                      print the HTTP API token (for Rex)
 `)
 }
 
@@ -117,13 +117,13 @@ func debugf(f string, a ...any) {
 func selfPath() string {
 	p, err := os.Executable()
 	if err != nil {
-		return "agentproxy"
+		return "agent-proxy"
 	}
 	return p
 }
 
 func die(err error) {
-	fmt.Fprintln(os.Stderr, "agentproxy:", err)
+	fmt.Fprintln(os.Stderr, "agent-proxy:", err)
 	os.Exit(1)
 }
 
@@ -183,13 +183,14 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", envOr("AGENTPROXY_LISTEN", "127.0.0.1:7777"), "TCP address for the HTTP/WS API (\"\" to disable)")
 	rex := fs.String("rex", os.Getenv("AGENTPROXY_REX_URL"), "Rex WebSocket URL to dial out to (optional)")
-	rexToken := fs.String("rex-token", os.Getenv("AGENTPROXY_REX_TOKEN"), "bearer token sent to Rex (default: agentproxy token)")
+	rexToken := fs.String("rex-token", os.Getenv("AGENTPROXY_REX_TOKEN"), "bearer token sent to Rex (default: agent-proxy token)")
 	mirror := fs.String("mirror", envOr("AGENTPROXY_MIRROR", "none"), "auto-open new sessions in: none|herdr|hc|rex, or a list like hc,rex")
 	scroll := fs.Int("scrollback", 4<<20, "scrollback bytes kept per session")
 	idle := fs.Duration("idle-after", 1500*time.Millisecond, "no output for this long => status idle")
 	herdr := fs.String("herdr-bin", "", "herdr binary (default $HERDR_BIN_PATH or herdr)")
 	hc := fs.String("hc-bin", "hc", "herdr-core binary")
 	rexBin := fs.String("rex-bin", envOr("AGENTPROXY_REX_BIN", "rex"), "Rex binary (for --mirror rex)")
+	herdrSpace := fs.String("herdr-space", envOr("AGENTPROXY_HERDR_SPACE", "agentproxy"), "Herdr app space that shows hc views (\"\" = do not show them in the Herdr app)")
 	rexSession := fs.String("rex-session", envOr("AGENTPROXY_REX_SESSION", "agentproxy"), "Rex session (label or ID) that holds mirrored windows")
 	daemon := fs.Bool("daemon", false, "start in background if not already running, then exit")
 	_ = fs.Parse(args)
@@ -216,7 +217,7 @@ func cmdServe(args []string) error {
 	}
 	// Viewers run in the session's cwd, so the socket they get must be absolute.
 	sp := absSockPath()
-	m := NewManager(Config{Scrollback: *scroll, IdleAfter: *idle, Mirror: *mirror, HerdrBin: *herdr, HCBin: *hc, RexBin: *rexBin, RexSession: *rexSession, Self: selfPath(), Sock: sp})
+	m := NewManager(Config{Scrollback: *scroll, IdleAfter: *idle, Mirror: *mirror, HerdrBin: *herdr, HCBin: *hc, RexBin: *rexBin, RexSession: *rexSession, HerdrSpace: *herdrSpace, Self: selfPath(), Sock: sp})
 	api := &API{m: m, token: token}
 
 	if err := checkSockPath(sp); err != nil {
@@ -233,7 +234,7 @@ func cmdServe(args []string) error {
 	}
 	_ = os.Chmod(sp, 0o600)
 	go func() { log.Fatal((&http.Server{Handler: logRequests(api.Handler(false))}).Serve(ul)) }()
-	log.Printf("agentproxy %s listening on unix:%s", version, sp)
+	log.Printf("agent-proxy %s listening on unix:%s", version, sp)
 
 	if *listen != "" {
 		host, _, _ := net.SplitHostPort(*listen)
@@ -245,7 +246,7 @@ func cmdServe(args []string) error {
 			return err
 		}
 		go func() { log.Fatal((&http.Server{Handler: logRequests(api.Handler(true))}).Serve(tl)) }()
-		log.Printf("HTTP/WS API on http://%s (token: agentproxy token)", *listen)
+		log.Printf("HTTP/WS API on http://%s (token: agent-proxy token)", *listen)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -356,7 +357,7 @@ func (c *client) doStatus(method, path string, body, out any) (int, error) {
 	req, _ := http.NewRequest(method, "http://agentproxy"+path, rd)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("daemon not reachable (%v) — start it with: agentproxy serve --daemon", err)
+		return 0, fmt.Errorf("daemon not reachable (%v) — start it with: agent-proxy serve --daemon", err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -402,7 +403,7 @@ func cmdRun(args []string, attach bool) error {
 	_ = fs.Parse(args)
 	argv := fs.Args()
 	if len(argv) == 0 {
-		return errors.New("missing command, e.g. agentproxy " + name + " -- claude")
+		return errors.New("missing command, e.g. agent-proxy " + name + " -- claude")
 	}
 	if *cwd == "" && *cwdHerdr {
 		if *cwd = cwdFromHerdrContext(); *cwd == "" {
@@ -493,7 +494,7 @@ func cmdAttach(args []string) error {
 		os.Setenv("AGENTPROXY_SOCK", *sock)
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: agentproxy attach NAME")
+		return errors.New("usage: agent-proxy attach NAME")
 	}
 	return attachSession(fs.Arg(0), *replay, *passive, !*noDetach, *osc)
 }
@@ -537,7 +538,7 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 		restore()
 		rep.finish()
 		if msg != "" {
-			fmt.Fprintf(os.Stderr, "\r\n[agentproxy] %s\r\n", msg)
+			fmt.Fprintf(os.Stderr, "\r\n[agent-proxy] %s\r\n", msg)
 		}
 		os.Exit(code)
 	}
@@ -607,7 +608,7 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 					finish(fmt.Sprintf("%s exited (code %d)", name, m.Code), m.Code)
 				case "overflow":
 					out.Flush()
-					finish("terminal too slow, dropped; reattach with: agentproxy attach "+rep.sessionID, 1)
+					finish("terminal too slow, dropped; reattach with: agent-proxy attach "+rep.sessionID, 1)
 				}
 			}
 		}
@@ -684,7 +685,7 @@ func cmdSend(args []string) error {
 	keys := fs.String("keys", "", "comma-separated keys: enter,esc,ctrl+c,up,tab...")
 	_ = fs.Parse(fl)
 	if len(pos) < 1 {
-		return errors.New("usage: agentproxy send NAME [--submit] [--keys k1,k2] [TEXT...]")
+		return errors.New("usage: agent-proxy send NAME [--submit] [--keys k1,k2] [TEXT...]")
 	}
 	c := Cmd{Text: strings.Join(pos[1:], " "), Submit: *submit}
 	if *keys != "" {
@@ -699,7 +700,7 @@ func cmdText(args []string) error {
 	lines := fs.Int("lines", 50, "lines")
 	_ = fs.Parse(fl)
 	if len(pos) != 1 {
-		return errors.New("usage: agentproxy text NAME [--lines N]")
+		return errors.New("usage: agent-proxy text NAME [--lines N]")
 	}
 	var s string
 	if err := newClient().do("GET", fmt.Sprintf("/v1/sessions/%s/text?lines=%d", url.PathEscape(pos[0]), *lines), nil, &s); err != nil {
@@ -716,7 +717,7 @@ func cmdWait(args []string) error {
 	to := fs.Duration("timeout", 0, "timeout (0 = forever)")
 	_ = fs.Parse(fl)
 	if len(pos) != 1 {
-		return errors.New("usage: agentproxy wait NAME [--until idle] [--timeout 10m]")
+		return errors.New("usage: agent-proxy wait NAME [--until idle] [--timeout 10m]")
 	}
 	var info SessionInfo
 	err := newClient().do("POST", "/v1/sessions/"+url.PathEscape(pos[0])+"/wait", Cmd{Until: *until, TimeoutMs: int(to.Milliseconds())}, &info)
@@ -729,7 +730,7 @@ func cmdWait(args []string) error {
 
 func cmdKill(cmd string, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: agentproxy %s NAME", cmd)
+		return fmt.Errorf("usage: agent-proxy %s NAME", cmd)
 	}
 	if cmd == "rm" {
 		return newClient().do("DELETE", "/v1/sessions/"+url.PathEscape(args[0]), nil, nil)
@@ -744,11 +745,11 @@ func cmdOpen(args []string) error {
 	asJSON := fs.Bool("json", false, "JSON output")
 	_ = fs.Parse(fl)
 	if len(pos) != 1 || *in == "" {
-		return errors.New("usage: agentproxy open NAME|ID --in hc,rex,herdr")
+		return errors.New("usage: agent-proxy open NAME|ID --in hc,rex,herdr")
 	}
 	res, err := openInDaemon(pos[0], splitTargets(*in), true)
 	if errors.Is(err, errOldDaemon) {
-		return errors.New("daemon too old: restart it (agentproxy serve --daemon after stopping the old one)")
+		return errors.New("daemon too old: restart it (agent-proxy serve --daemon after stopping the old one)")
 	}
 	if err != nil {
 		return err
@@ -797,7 +798,7 @@ func openInDaemon(key string, targets []string, focus bool) ([]OpenResult, error
 
 func cmdHerdrOpen(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: agentproxy herdr-open NAME")
+		return errors.New("usage: agent-proxy herdr-open NAME")
 	}
 	return openHerdr(args[0])
 }
@@ -837,7 +838,7 @@ func cmdPick(args []string) error {
 		return err
 	}
 	if len(list) == 0 {
-		fmt.Println("no agentproxy sessions. start one: agentproxy spawn -- claude")
+		fmt.Println("no agent-proxy sessions. start one: agent-proxy spawn -- claude")
 		time.Sleep(2 * time.Second)
 		return nil
 	}

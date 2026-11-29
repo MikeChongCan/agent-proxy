@@ -44,7 +44,7 @@ func splitTargets(list string) []string {
 }
 
 // Open opens a view of the session in each target host. The view runs
-// `agentproxy attach --sock <socket> <id>`, so it binds to this daemon and
+// `agent-proxy attach --sock <socket> <id>`, so it binds to this daemon and
 // this session, never to a name.
 func (m *Manager) Open(s *Session, targets []string, focus bool) []OpenResult {
 	return m.OpenWith(s, targets, focus, nil)
@@ -64,7 +64,7 @@ func (m *Manager) OpenWith(s *Session, targets []string, focus bool, herdrSock *
 		} else {
 			switch t {
 			case "hc":
-				r.Action, err = hcOpen(m.cfg.HCBin, m.cfg.Self, m.sock(), info)
+				r.Action, err = hcOpen(m.cfg.HCBin, m.cfg.Self, m.sock(), m.cfg.HerdrSpace, info)
 			case "rex":
 				r.Action, err = rexOpen(m.cfg.RexBin, m.cfg.RexSession, m.cfg.Self, m.sock(), info, focus)
 			case "herdr":
@@ -118,13 +118,13 @@ func attachArgv(cmd, sock, id string) []string {
 	return []string{cmd, "attach", "--sock", sock, id}
 }
 
-// viewerCmd is the agentproxy binary a frontend server (hc, Rex) runs. Those
+// viewerCmd is the agent-proxy binary a frontend server (hc, Rex) runs. Those
 // servers have their own PATH, so prefer the absolute path of this binary.
 func viewerCmd(self string) string {
 	if self != "" {
 		return self
 	}
-	return "agentproxy"
+	return "agent-proxy"
 }
 
 // runCmd runs a frontend CLI and returns its combined output. Tests replace it.
@@ -181,7 +181,10 @@ const hcLabel = "agentproxy.session"
 // hcOpen starts a persistent herdr-core terminal that views the session, or
 // finds the one that exists (by the agentproxy.session=<id> label). hc has
 // no focus command, so an existing view gives "exists".
-func hcOpen(bin, self, sock string, info *SessionInfo) (string, error) {
+// herdrSpace, when set, adds the labels herdr.space=<herdrSpace> and
+// herdr.tab=<session id>: the Herdr desktop app shows hc terminals with these
+// labels, and an id it does not know becomes a new space or tab.
+func hcOpen(bin, self, sock, herdrSpace string, info *SessionInfo) (string, error) {
 	if bin == "" {
 		bin = "hc"
 	}
@@ -215,7 +218,11 @@ func hcOpen(bin, self, sock string, info *SessionInfo) (string, error) {
 		if info.Cwd != "" {
 			args = append(args, "--cwd", info.Cwd)
 		}
-		args = append(args, "--name", name, "--label", label, "--")
+		args = append(args, "--name", name, "--label", label)
+		if herdrSpace != "" {
+			args = append(args, "--label", "herdr.space="+herdrSpace, "--label", "herdr.tab="+info.ID)
+		}
+		args = append(args, "--")
 		return runCmd(bin, append(args, argv...)...)
 	}
 	out, err := run(name)
@@ -421,7 +428,7 @@ func rexBlockState(bin, sid, block string) (string, error) {
 // no label lookup, so this is not idempotent.
 //
 //	herdr tab create --label NAME --cwd DIR [--focus|--no-focus]  → .result.root_pane.pane_id
-//	herdr pane run <pane_id> "agentproxy attach --sock S ID"
+//	herdr pane run <pane_id> "agent-proxy attach --sock S ID"
 //
 // herdrSock, when set, is the caller's HERDR_SOCKET_PATH: both commands run
 // with it, so the tab lands in the caller's herdr session.
@@ -469,11 +476,11 @@ func herdrBin() string {
 	return "herdr"
 }
 
-// attachCmdName prefers the bare command name when agentproxy is on PATH, so
+// attachCmdName prefers the bare command name when agent-proxy is on PATH, so
 // herdr's resume command ("first word must be a plain command") works.
 func attachCmdName(self string) string {
-	if p, err := exec.LookPath("agentproxy"); err == nil && p != "" {
-		return "agentproxy"
+	if p, err := exec.LookPath("agent-proxy"); err == nil && p != "" {
+		return "agent-proxy"
 	}
 	return viewerCmd(self)
 }

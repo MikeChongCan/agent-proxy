@@ -1,4 +1,4 @@
-# Design: agentproxy as an hc and Rex plugin
+# Design: agent-proxy as an hc and Rex plugin
 
 Issue: #1. Revision 4 (after sol-loop rounds 1–3: Sol S1–S18, agy G1–G15). Platforms: macOS, Linux; hc
 parts also on Windows.
@@ -33,20 +33,20 @@ code or reproduced):
   Lua actions live in `~/.config/rex/init.lua` (`rex.action`, `rex.ui.pick`). No external block providers exist.
 - **herdr 0.9.5**: `pane report-agent --state idle|working|blocked|unknown --seq N -- RESUME…` and
   `pane release-agent`. The first word of the resume command must be a plain command.
-- `agentproxy attach` already accepts `--sock PATH`.
+- `agent-proxy attach` already accepts `--sock PATH`.
 
 ## 3. Decisions
 
 ### 3.1 One owner
-agentproxy owns the process, PTY, scrollback, input, size and status. Hosts own views. When a view closes
+agent-proxy owns the process, PTY, scrollback, input, size and status. Hosts own views. When a view closes
 (viewer killed, tab closed, `Ctrl-\`), the client only detaches. Only `kill`/`rm` or the child's exit ends a
 session. This is the current behavior. A test now locks it in.
 
 ### 3.2 Bind by session ID (D6)
-- Generated viewer and resume commands are always `<abs agentproxy> attach --sock <daemon's effective socket> <id>`,
+- Generated viewer and resume commands are always `<abs agent-proxy> attach --sock <daemon's effective socket> <id>`,
   so a host's own `AGENTPROXY_SOCK`/`AGENTPROXY_HOME` cannot point the viewer at another daemon. The daemon
   makes the socket path absolute at startup, because viewers run in the session's cwd. The `env`
-  wrapper is removed, so `agentproxy` stays the first word for herdr.
+  wrapper is removed, so `agent-proxy` stays the first word for herdr.
 - Names shaped like an ID (`^s[0-9a-f]{10}$`) are rejected, so a name can never capture an ID lookup.
 - `attachSession` sets the reporter's session to `hello.session.id`. `cmdRun`, `cmdPick`, `cmdHerdrOpen`,
   `herdrOpen`, `hcOpen`, `rexOpen` and the Rex plugin pass IDs. Names are only for display.
@@ -141,7 +141,7 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   detach does not undo it.
 - The non-owner view shows output formatted for the owner's size. That is documented.
 
-### 3.7 `agentproxy open NAME|ID --in hc,rex,herdr` (D9, D10)
+### 3.7 `agent-proxy open NAME|ID --in hc,rex,herdr` (D9, D10)
 - Runs **in the daemon**, through a new command `open`, so the daemon's `--hc-bin`, `--rex-bin`,
   `--rex-session` and `--herdr-bin` apply. It is served **only on the unix socket**. It is refused on the TCP
   API, `/v1/rpc` and the uplink, because it launches host programs.
@@ -149,7 +149,7 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   created|exists|focused, error?}`.
 - `herdr-open` becomes an alias for `open --in herdr`. If the running daemon is older and has no `open`
   endpoint (404), `herdr-open` and `pick --herdr` fall back to the old local path. `open` itself then
-  fails with "daemon too old: restart it (agentproxy serve --daemon after stopping the old one)".
+  fails with "daemon too old: restart it (agent-proxy serve --daemon after stopping the old one)".
 - Spawn-time mirrors call the same code with `focus=false`, except for the herdr plugin's own "new"
   action (`--origin herdr-plugin`), which keeps focus as today. `open` uses `focus=true`.
 - One mutex per target serializes lookup and create in the daemon (mirror and `open` in the same process).
@@ -179,13 +179,13 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   idempotent (herdr has no label lookup). That is documented.
 
 ### 3.8 Shipped plugin file
-- `rex/agentproxy.lua` (in the repo and the release archive) defines three Rex actions:
-  - `agentproxy-open`: pick a session (from `agentproxy ls --json`; label = name, value = ID), then
-    `agentproxy open <id> --in rex`.
-  - `agentproxy-new`: pick claude, codex or shell, then `agentproxy spawn --mirror rex -- <cmd>`.
-  - `agentproxy-kill`: pick a session, then `agentproxy kill <id>`.
+- `rex/agent-proxy.lua` (in the repo and the release archive) defines three Rex actions:
+  - `agentproxy-open`: pick a session (from `agent-proxy ls --json`; label = name, value = ID), then
+    `agent-proxy open <id> --in rex`.
+  - `agentproxy-new`: pick claude, codex or shell, then `agent-proxy spawn --mirror rex -- <cmd>`.
+  - `agentproxy-kill`: pick a session, then `agent-proxy kill <id>`.
 
-  Install it with one documented `dofile("…/agentproxy.lua")` line in `~/.config/rex/init.lua`. All three
+  Install it with one documented `dofile("…/agent-proxy.lua")` line in `~/.config/rex/init.lua`. All three
   actions are required. The implementation first verifies the Lua process and picker APIs (`rex.exec`,
   `rex.ui.pick`) with `rex do -e`. Only if Rex 0.1.0-preview.25 cannot run a program and read its stdout
   is the module cut from this PR. In that case, a follow-up issue is filed and the cut is stated in the PR.
@@ -196,7 +196,7 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
 - Native Rex host/provider, OSC 7577 resume: no contract; daemon restart kills sessions.
 - Herdr app mod: hc views without `herdr.space`/`herdr.tab` labels do not show in herdr-app, and the mod API
   has no list picker (agy G8, Sol S12). It is a follow-up issue.
-- hc templates and `agentproxy install` commands: not needed for D1–D11. A template session would also lack
+- hc templates and `agent-proxy install` commands: not needed for D1–D11. A template session would also lack
   the ID label.
 - `herdr report-metadata` and `[[events]]`: display only.
 

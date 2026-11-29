@@ -1,11 +1,16 @@
-# agentproxy
+# agent-proxy
+
+The command is `agent-proxy`. Some identifiers keep the old spelling on purpose so existing
+setups keep working: the `AGENTPROXY_*` environment variables, `~/.agentproxy`, the hc label
+`agentproxy.session`, the Rex label `agentproxy:<id>` and session `agentproxy`, the Rex
+actions `agentproxy_*`, and the herdr plugin id `agentproxy`.
 
 A single Go daemon that **owns the PTYs** of your terminal and coding-agent CLIs
 (Claude Code, Codex, Amp, plain shells…). Every frontend attaches to the same live
 session as an equal client and can type into it:
 
 ```
-                     ┌──────────────────────────── agentproxy serve ───────────────────────────┐
+                     ┌──────────────────────────── agent-proxy serve ───────────────────────────┐
   claude / codex ◄──►│ PTY + 4 MB scrollback ring + status (output activity / OSC 7501)        │
                      │                                                                          │
                      │  unix socket ~/.agentproxy/agentproxy.sock   (CLI, herdr panes, hc)      │
@@ -14,7 +19,7 @@ session as an equal client and can type into it:
                      └───────▲───────────────────▲───────────────────────▲─────────────────────┘
                              │                   │                       │
                 herdr pane:  │      hc terminal: │              Rex: HTTP/WS API or
-        `agentproxy attach X`│ `agentproxy attach X`            the uplink protocol
+        `agent-proxy attach X`│ `agent-proxy attach X`            the uplink protocol
 ```
 
 * Pure Go standard library — no third-party modules (own PTY + WebSocket code).
@@ -25,20 +30,20 @@ session as an equal client and can type into it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MikeChongCan/agent-proxy/main/install.sh | sh
-agentproxy serve --daemon --mirror hc,rex   # or: agentproxy serve (foreground, logs to stderr)
+agent-proxy serve --daemon --mirror hc,rex   # or: agent-proxy serve (foreground, logs to stderr)
 ```
 
 The script gets the right binary for macOS or Linux (arm64, amd64) from
 [GitHub Releases](https://github.com/MikeChongCan/agent-proxy/releases), checks its
 SHA-256 and puts it in `~/.local/bin`. Set `AGENTPROXY_INSTALL_DIR` for another folder or
 `AGENTPROXY_VERSION=v0.2.0` for a fixed version. herdr's resume command needs
-`agentproxy` on your `PATH`.
+`agent-proxy` on your `PATH`.
 
 Windows (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/MikeChongCan/agent-proxy/main/install.ps1 | iex
-agentproxy serve --daemon --mirror hc
+agent-proxy serve --daemon --mirror hc
 ```
 
 See [Windows](#windows) for details.
@@ -47,18 +52,18 @@ From source (Go 1.22+):
 
 ```sh
 git clone https://github.com/MikeChongCan/agent-proxy && cd agent-proxy
-go build -o ~/.local/bin/agentproxy .
+go build -o ~/.local/bin/agent-proxy .
 ```
 
-Logs (daemon mode): `~/.agentproxy/agentproxy.log`. Token: `agentproxy token`.
+Logs (daemon mode): `~/.agentproxy/agentproxy.log`. Token: `agent-proxy token`.
 
 ### Agent skill
 
-`skills/agentproxy/SKILL.md` teaches a coding agent (Claude Code and others) to use
-agentproxy. Install it for Claude Code:
+`skills/agent-proxy/SKILL.md` teaches a coding agent (Claude Code and others) to use
+agent-proxy. Install it for Claude Code:
 
 ```sh
-mkdir -p ~/.claude/skills && cp -R skills/agentproxy ~/.claude/skills/
+mkdir -p ~/.claude/skills && cp -R skills/agent-proxy ~/.claude/skills/
 ```
 
 ### Release
@@ -70,27 +75,27 @@ on GitHub Releases.
 ## Everyday use
 
 ```sh
-agentproxy run -- claude                     # start + attach here (Ctrl-\ detaches, agent keeps running)
-agentproxy spawn --name rev -- codex         # start in background
-agentproxy ls
-agentproxy attach rev                        # from any terminal, herdr pane or hc terminal
-agentproxy send rev --submit "review the diff in src/"
-agentproxy wait rev --until idle --timeout 15m
-agentproxy text rev --lines 40               # plain-text tail (ANSI stripped)
-agentproxy send rev --keys esc               # keys: enter esc tab up down ctrl+c shift+tab …
-agentproxy kill rev ; agentproxy rm rev
-agentproxy open rev --in hc,rex              # open in hosts; an open view gives exists / focused
+agent-proxy run -- claude                     # start + attach here (Ctrl-\ detaches, agent keeps running)
+agent-proxy spawn --name rev -- codex         # start in background
+agent-proxy ls
+agent-proxy attach rev                        # from any terminal, herdr pane or hc terminal
+agent-proxy send rev --submit "review the diff in src/"
+agent-proxy wait rev --until idle --timeout 15m
+agent-proxy text rev --lines 40               # plain-text tail (ANSI stripped)
+agent-proxy send rev --keys esc               # keys: enter esc tab up down ctrl+c shift+tab …
+agent-proxy kill rev ; agent-proxy rm rev
+agent-proxy open rev --in hc,rex              # open in hosts; an open view gives exists / focused
 ```
 
 Session names are 1–32 characters of `a-z 0-9 - _` and start with a letter or digit (the
 rule hc uses). A name shaped like a session ID (`s` + 10 hex digits) is rejected. Without
-`--name`, agentproxy makes one from the command, like `claude-1`. Every command takes a
+`--name`, agent-proxy makes one from the command, like `claude-1`. Every command takes a
 name or an ID.
 
 ## Open a session in a host (`open`)
 
 ```sh
-agentproxy open rev --in hc,rex,herdr
+agent-proxy open rev --in hc,rex,herdr
 ```
 
 `open` runs in the daemon, so the daemon's `--hc-bin`, `--rex-bin`, `--rex-session` and
@@ -108,7 +113,7 @@ lookup, so `open --in herdr` always makes a new tab. `herdr-open NAME` is the sa
 is sent to the daemon). Exited sessions are rejected. If the running daemon is older and
 has no `open`, restart it (`herdr-open` and `pick --herdr` then fall back to the old way).
 
-Every view runs `/abs/path/agentproxy attach --sock <daemon socket> <session id>`, so a
+Every view runs `/abs/path/agent-proxy attach --sock <daemon socket> <session id>`, so a
 view never binds to a name that a new session reused, and never to another daemon.
 Closing a view only detaches. Only `kill`, `rm` or the program's exit ends a session, and
 then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the block.
@@ -118,8 +123,8 @@ then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the
 **Plugin** (`herdr-plugin/`):
 
 ```sh
-herdr plugin link /path/to/agentproxy/herdr-plugin     # dev
-# or push it to GitHub with the topic `herdr-plugin` and: herdr plugin install you/agentproxy/herdr-plugin
+herdr plugin link /path/to/agent-proxy/herdr-plugin     # dev
+# or push it to GitHub with the topic `herdr-plugin` and: herdr plugin install you/agent-proxy/herdr-plugin
 ```
 
 * `[[startup]]` starts the daemon with `--mirror herdr`, so **any session Rex starts appears
@@ -135,11 +140,11 @@ herdr plugin link /path/to/agentproxy/herdr-plugin     # dev
   ```
 
 **Agent status in the sidebar.** Inside a herdr pane the foreground process is
-`agentproxy`, not `claude`, so herdr's own detection can't see the agent. The attach client
+`agent-proxy`, not `claude`, so herdr's own detection can't see the agent. The attach client
 reports for it via herdr's integration API:
 
 ```
-herdr pane report-agent $HERDR_PANE_ID --source agentproxy --agent claude --state working|idle|blocked --seq N -- agentproxy attach --sock S ID
+herdr pane report-agent $HERDR_PANE_ID --source agentproxy --agent claude --state working|idle|blocked --seq N -- agent-proxy attach --sock S ID
 herdr pane release-agent $HERDR_PANE_ID --source agentproxy --agent claude --seq N    # on detach/exit
 ```
 
@@ -149,16 +154,16 @@ resume command, which lets herdr re-attach the pane after a restore.
 ## herdr-core (`hc`) integration
 
 ```sh
-agentproxy serve --daemon --mirror hc        # every new session opens as an hc terminal
-agentproxy open rev --in hc                  # or open one session on demand
+agent-proxy serve --daemon --mirror hc       # every new session opens as an hc terminal
+agent-proxy open rev --in hc                  # or open one session on demand
 ```
 
-agentproxy runs:
+agent-proxy runs:
 
 ```
 hc ls --json --label agentproxy.session=<id>          # an open view gives "exists"
 hc run --bg --rm --no-parent --outlive-parent --cwd <session cwd> --name <name> \
-  --label agentproxy.session=<id> -- /abs/agentproxy attach --sock <socket> <id>
+  --label agentproxy.session=<id> -- /abs/agent-proxy attach --sock <socket> <id>
 ```
 
 The terminal is named like the session. If another live hc terminal has that name, it is
@@ -169,33 +174,40 @@ status.
 
 Status in hc and Rex: see [Status](#status).
 
+### Herdr desktop app
+
+hc views also show in the Herdr app: each one gets the labels `herdr.space=agentproxy` and
+`herdr.tab=<session id>`, so the app shows a space named **agentproxy** with one tab per
+session. Pick another space with `--herdr-space NAME` (or `AGENTPROXY_HERDR_SPACE`). An empty
+value (`--herdr-space ""`) keeps hc views out of the Herdr app.
+
 ## Windows
 
-agentproxy runs on Windows 10 1809+ and Windows 11 (amd64, arm64). It uses ConPTY for the
+agent-proxy runs on Windows 10 1809+ and Windows 11 (amd64, arm64). It uses ConPTY for the
 session terminals and an AF_UNIX socket (`%USERPROFILE%\.agentproxy\agentproxy.sock`) for
 the CLI, so the commands are the same as on macOS and Linux.
 
 Install: `install.ps1` gets the zip for your CPU from GitHub Releases, checks its SHA-256
-against `checksums.txt`, puts `agentproxy.exe` in `%LOCALAPPDATA%\Programs\agentproxy`,
+against `checksums.txt`, puts `agent-proxy.exe` in `%LOCALAPPDATA%\Programs\agent-proxy`,
 adds that folder to your user `PATH` and prints the version. Options (set them before
 `irm … | iex`): `$env:AGENTPROXY_VERSION = "v0.2.0"`, `$env:AGENTPROXY_INSTALL_DIR`,
 `$env:AGENTPROXY_NO_MODIFY_PATH = "1"`.
 
 ```powershell
-agentproxy serve --daemon --mirror hc
-agentproxy spawn --name rev -- claude          # or: -- pwsh, -- cmd
-agentproxy send rev --submit "review the diff"
-agentproxy wait rev --until idle --timeout 15m
-agentproxy text rev --lines 40
-agentproxy attach rev                          # in Windows Terminal; Ctrl-\ detaches
-taskkill /F /IM agentproxy.exe                 # stop the daemon (ends its sessions)
+agent-proxy serve --daemon --mirror hc
+agent-proxy spawn --name rev -- claude         # or: -- pwsh, -- cmd
+agent-proxy send rev --submit "review the diff"
+agent-proxy wait rev --until idle --timeout 15m
+agent-proxy text rev --lines 40
+agent-proxy attach rev                          # in Windows Terminal; Ctrl-\ detaches
+taskkill /F /IM agent-proxy.exe                 # stop the daemon (ends its sessions)
 ```
 
 What works: the daemon (`serve --daemon` starts it with no console window; it keeps
 running after you close the terminal or the ssh session), `spawn` / `run`, `send`, `text`,
 `wait`, `kill`, `rm`, the HTTP API with the token, `attach` in Windows Terminal or any
 console (raw VT input, size polled every 250 ms), and `--mirror hc` / `open --in hc`
-(herdr-core terminals run `agentproxy.exe attach --sock … ID`). If `hc.exe` is not on the
+(herdr-core terminals run `agent-proxy.exe attach --sock … ID`). If `hc.exe` is not on the
 daemon's `PATH`, pass `--hc-bin`.
 
 Differences from unix:
@@ -212,15 +224,15 @@ Differences from unix:
 ### Rex app: show every session as a Rex window (`--mirror rex`)
 
 ```sh
-agentproxy serve --daemon --mirror hc,rex      # every new session opens in hc AND in Rex
-agentproxy spawn --name test-1 --mirror rex -- claude
+agent-proxy serve --daemon --mirror hc,rex     # every new session opens in hc AND in Rex
+agent-proxy spawn --name test-1 --mirror rex -- claude
 ```
 
 Each session opens as a new window in one Rex session (label `agentproxy`, made on
 first use; change it with `--rex-session` or `AGENTPROXY_REX_SESSION`, a label or a full
 session ID). The window has one terminal block labeled `agentproxy:<id>` that runs the
 viewer, so typing in Rex, hc, herdr or the CLI all goes to the same PTY. A mirror does not
-take focus; `open` does. agentproxy runs:
+take focus; `open` does. agent-proxy runs:
 
 ```
 rex ls --json                                    # find the session by label or ID
@@ -230,31 +242,31 @@ rex api call -s <sid> session.focus_block '{"block_id":B}'      # live view, ope
 rex api call -s <sid> block.close '{"block_id":B}'              # dead view (exited, still shown)
 rex api call -s <sid> session.new_window '{"window_label":NAME,"focus":false,"layout":{"block":{
   "flavor":"com.superlogical.terminal.shell","label":"agentproxy:<id>",
-  "options":{"command":["/abs/agentproxy","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
+  "options":{"command":["/abs/agent-proxy","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
 rex api call session.create '{"label":"agentproxy","initial_windows":[...]}'   # first time
 ```
 
-Mirrors for hc and Rex use the absolute path of the agentproxy binary, because those
+Mirrors for hc and Rex use the absolute path of the agent-proxy binary, because those
 servers have their own `PATH`. Rex closes a block when its program ends, except after a
 failure in the first 250 ms (so you can read the error).
 
 ### Rex actions (Lua)
 
-`rex/agentproxy.lua` (in the repo and in each release archive) adds three Rex actions:
+`rex/agent-proxy.lua` (in the repo and in each release archive) adds three Rex actions:
 
 | Action | What it does |
 |---|---|
-| `agentproxy_open` | pick a session, then `agentproxy open <id> --in rex` |
-| `agentproxy_new` | pick Claude Code, Codex or a shell, then `agentproxy spawn --mirror rex -- <cmd>` |
-| `agentproxy_kill` | pick a session, then `agentproxy kill <id>` |
+| `agentproxy_open` | pick a session, then `agent-proxy open <id> --in rex` |
+| `agentproxy_new` | pick Claude Code, Codex or a shell, then `agent-proxy spawn --mirror rex -- <cmd>` |
+| `agentproxy_kill` | pick a session, then `agent-proxy kill <id>` |
 
 Install: add one line to `~/.config/rex/init.lua`, then run `rex config reload`:
 
 ```lua
-dofile("/path/to/agentproxy/rex/agentproxy.lua")
+dofile("/path/to/agent-proxy/rex/agent-proxy.lua")
 ```
 
-Rex runs programs with its own `PATH`. If it cannot find `agentproxy`, set
+Rex runs programs with its own `PATH`. If it cannot find `agent-proxy`, set
 `AGENTPROXY_BIN` for the Rex server. Each action also takes its choice as an argument,
 which skips the picker: `rex do agentproxy_open id=s1a2b3c4d5`,
 `rex do agentproxy_new agent=codex cwd=~/app`, `rex do agentproxy_kill id=s1a2b3c4d5`.
@@ -264,9 +276,9 @@ which skips the picker: `rex do agentproxy_open id=s1a2b3c4d5`,
 Two ways in. Both share one command vocabulary. The current Rex app does not call
 these itself yet; use `--mirror rex` above to see sessions in Rex.
 
-### A. Rex calls agentproxy (HTTP + WebSocket on 127.0.0.1:7777)
+### A. Rex calls agent-proxy (HTTP + WebSocket on 127.0.0.1:7777)
 
-Auth: `Authorization: Bearer $(agentproxy token)` or `?token=` (for WebSockets).
+Auth: `Authorization: Bearer $(agent-proxy token)` or `?token=` (for WebSockets).
 
 | Method & path | Body / query | |
 |---|---|---|
@@ -289,10 +301,10 @@ JSON: server sends `hello`, `status`, `exit`, `overflow`. The client may send
 `{"type":"resize",...}` or `{"type":"input","text":...,"submit":true}`. Use `passive=1` for
 headless consumers so Rex never fights a human over terminal size.
 
-### B. agentproxy dials Rex (`serve --rex ws://127.0.0.1:9000/agents`)
+### B. agent-proxy dials Rex (`serve --rex ws://127.0.0.1:9000/agents`)
 
 One multiplexed WebSocket, auto-reconnect with backoff, `Authorization: Bearer
-<--rex-token or agentproxy token>`.
+<--rex-token or agent-proxy token>`.
 
 proxy → Rex
 ```json
@@ -313,7 +325,7 @@ Rex → proxy (any command; `req` is echoed back)
 `offset` is the session's byte position before the chunk; a gap means chunks were dropped
 (slow consumer) — resync with `replay`.
 
-Try it without Rex: `go run ./examples/fakerex` then `agentproxy serve --rex ws://127.0.0.1:9000/agents`.
+Try it without Rex: `go run ./examples/fakerex` then `agent-proxy serve --rex ws://127.0.0.1:9000/agents`.
 
 ## Status
 
@@ -374,7 +386,7 @@ internal/pty   PTY + termios (linux, darwin), ConPTY + console (windows), no cgo
 internal/ws    minimal RFC 6455 WebSocket
 reporter.go    attach client status reporting (OSC 7501, herdr)
 herdr-plugin/  herdr-plugin.toml + scripts
-rex/           Rex Lua actions (agentproxy.lua)
+rex/           Rex Lua actions (agent-proxy.lua)
 examples/fakerex  Rex stand-in for testing
 skills/        agent skill (SKILL.md)
 install.sh     release installer (macOS, Linux)

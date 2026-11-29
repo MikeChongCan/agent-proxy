@@ -325,7 +325,7 @@ func (s *Session) scanOSCLocked(data []byte) {
 // onOSC7501Locked applies one OSC 7501 payload. A record without a valid
 // state is ignored and does not make the OSC status authoritative. So is a
 // record whose msg is not base64: hc and Rex reject such a record, and
-// agentproxy must not show a state the hosts never see.
+// agent-proxy must not show a state the hosts never see.
 func (s *Session) onOSC7501Locked(payload string) {
 	st, valid := parseOSC7501(payload)
 	if !valid {
@@ -749,6 +749,7 @@ type Config struct {
 	HCBin      string
 	RexBin     string
 	RexSession string
+	HerdrSpace string // Herdr app space for hc views ("" = not shown in the Herdr app)
 	Self       string
 	Sock       string // the daemon's socket, absolute
 }

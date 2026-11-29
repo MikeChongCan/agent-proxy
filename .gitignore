@@ -1,4 +1,4 @@
-/agentproxy
+/agent-proxy
 /dist/
 *.test
 .DS_Store

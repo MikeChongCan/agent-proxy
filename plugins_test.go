@@ -565,7 +565,7 @@ func TestReporterHerdrSeqResumeAndRelease(t *testing.T) {
 		}
 		last = seq
 		if i < len(calls)-1 {
-			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- agentproxy attach --sock /tmp/ap.sock s0123456789") &&
+			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- agent-proxy attach --sock /tmp/ap.sock s0123456789") &&
 				!strings.HasSuffix(strings.Join(c, " "), "-- /bin/ap attach --sock /tmp/ap.sock s0123456789") {
 				t.Fatalf("report without resume command: %v", c)
 			}
@@ -1170,6 +1170,20 @@ func TestOpenHCRunArgv(t *testing.T) {
 		" -- /bin/ap attach --sock /tmp/ap.sock " + s.ID
 	if got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+}
+
+// With a Herdr space set, hc views carry herdr.space and herdr.tab, so the
+// Herdr desktop app shows them (one tab per session).
+func TestOpenHCHerdrAppLabels(t *testing.T) {
+	m := newFakeManager(t)
+	m.cfg.HerdrSpace = "agentproxy"
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev", Cwd: testDir})
+	f := newFakeHosts(t)
+	openOne(t, m, s, "hc", false)
+	got := strings.Join(f.find("hc", "run"), " ")
+	if !strings.Contains(got, "--label herdr.space=agentproxy --label herdr.tab="+s.ID+" --") {
+		t.Fatalf("hc run %q has no Herdr labels", got)
 	}
 }
 
