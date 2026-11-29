@@ -1,0 +1,37 @@
+id = "agentproxy"
+name = "agentproxy"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Run coding agents inside agentproxy so herdr, herdr-core and Rex share the same live terminal."
+platforms = ["macos", "linux"]
+
+# Make sure the agentproxy daemon is up whenever herdr starts.
+# Sessions Rex spawns are auto-opened as herdr tabs (--mirror herdr).
+[[startup]]
+command = ["sh", "scripts/start.sh"]
+
+[[actions]]
+id = "new-claude"
+title = "agentproxy: new Claude Code session"
+contexts = ["workspace"]
+command = ["sh", "scripts/new.sh", "claude"]
+
+[[actions]]
+id = "new-codex"
+title = "agentproxy: new Codex session"
+contexts = ["workspace"]
+command = ["sh", "scripts/new.sh", "codex"]
+
+[[actions]]
+id = "new-shell"
+title = "agentproxy: new shared shell"
+contexts = ["workspace"]
+command = ["sh", "scripts/new.sh"]
+
+[[panes]]
+id = "sessions"
+title = "agentproxy sessions"
+placement = "popup"
+width = "70%"
+height = "50%"
+command = ["sh", "scripts/pick.sh"]
