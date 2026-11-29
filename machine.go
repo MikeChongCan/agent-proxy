@@ -126,6 +126,20 @@ func remoteBin(m Machine) string {
 	return "fleet-central"
 }
 
+// checkedBin is remoteBin after a check: the path goes into a remote command
+// line, so it must be a safe word. It is checked before every ssh use.
+func checkedBin(m Machine) (string, error) {
+	b := remoteBin(m)
+	if !safePathRe.MatchString(b) {
+		src := "bin of machine " + m.Name
+		if m.Bin == "" {
+			src = "bin (from AGENTPROXY_REMOTE_BIN)"
+		}
+		return "", fmt.Errorf("unsafe %s %q: use a path with letters, digits and _ . / \\ : + @ ~ - only (no spaces, quotes or shell characters, no leading -)", src, b)
+	}
+	return b, nil
+}
+
 // safePathRe is a word that is safe in a remote command line on any shell and
 // on cmd.exe: no whitespace, quotes or metacharacters, no leading dash.
 var safePathRe = regexp.MustCompile(`^[A-Za-z0-9_./\\:+@~][A-Za-z0-9_./\\:+@~-]*$`)
@@ -207,8 +221,12 @@ func sshExec(ctx context.Context, m Machine, argv []string, stdin []byte) (stdou
 	if stdin != nil {
 		req.Stdin = base64.StdEncoding.EncodeToString(stdin)
 	}
+	bin, err := checkedBin(m)
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	b, _ := json.Marshal(req)
-	return sshRun(ctx, m, b, remoteBin(m), "__exec")
+	return sshRun(ctx, m, b, bin, "__exec")
 }
 
 // sshRun runs a remote command and maps transport failures to errors.
@@ -353,7 +371,11 @@ func attachArgvOn(m Machine, args []string) ([]string, error) {
 	if !attachTargetRe.MatchString(target) {
 		return nil, errors.New("usage: fleet-central attach --on MACHINE NAME|ID")
 	}
-	argv := []string{remoteBin(m), "attach"}
+	bin, err := checkedBin(m)
+	if err != nil {
+		return nil, err
+	}
+	argv := []string{bin, "attach"}
 	if passive {
 		argv = append(argv, "--passive")
 	}
@@ -512,6 +534,9 @@ func machineAdd(args []string) error {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return fmt.Errorf("invalid ssh target %q", m.SSH)
 	}
+	if m.Bin != "" && !safePathRe.MatchString(m.Bin) {
+		return fmt.Errorf("invalid --bin %q: use a path with letters, digits and _ . / \\ : + @ ~ - only (no spaces, quotes or shell characters, no leading -)", m.Bin)
+	}
 	if m.OS != "" && !validOS(m.OS) {
 		return fmt.Errorf("invalid --os %q: use darwin, linux or windows", m.OS)
 	}
@@ -584,7 +609,11 @@ func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return RemoteVersion{}, fmt.Errorf("bad ssh target %q", m.SSH)
 	}
-	so, se, code, err := sshRun(ctx, m, nil, remoteBin(m), "version", "--json")
+	bin, err := checkedBin(m)
+	if err != nil {
+		return RemoteVersion{}, err
+	}
+	so, se, code, err := sshRun(ctx, m, nil, bin, "version", "--json")
 	if err != nil {
 		return RemoteVersion{}, err
 	}
