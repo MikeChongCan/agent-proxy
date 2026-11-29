@@ -196,11 +196,29 @@ type execRequest struct {
 	Stdin string `json:"stdin_b64,omitempty"`
 }
 
-func missingBinary(code int, stderr []byte) bool {
+// missingBinary reports that the remote CLI itself failed to launch: the
+// remote shell said that bin (the command we ran) is not found. A failure
+// inside __exec (a child program that is not installed, any other error) is
+// not "missing": its output and exit code must pass through.
+//
+// Unix shells exit 127: "bash: BIN: command not found", "sh: 1: BIN: not
+// found", "zsh:1: command not found: BIN", "bash: BIN: No such file or
+// directory". Windows cmd.exe and PowerShell print the message with the name
+// quoted and exit 1 (or 9009, which ssh shows as 49).
+func missingBinary(code int, stderr []byte, bin string) bool {
+	if code == 0 || bin == "" {
+		return false
+	}
+	q := regexp.QuoteMeta(bin)
 	s := string(stderr)
-	return code == 127 ||
-		strings.Contains(s, "is not recognized as an internal or external command") ||
-		strings.Contains(s, "command not found")
+	if code == 127 {
+		unix := regexp.MustCompile(`(?m)(?:^|: )` + q + `: (?:command not found|not found|No such file or directory)\s*$|^[^\n]*command not found: ` + q + `\s*$`)
+		if unix.MatchString(s) {
+			return true
+		}
+	}
+	win := regexp.MustCompile(`'` + q + `' is not recognized as (?:an internal or external command|the name of a cmdlet)`)
+	return win.MatchString(s)
 }
 
 // missingBinErr: fleet-central is not installed (or not on PATH) on a machine.
@@ -238,7 +256,7 @@ func sshRun(ctx context.Context, m Machine, stdin []byte, args ...string) (stdou
 	if code == 255 {
 		return stdout, stderr, code, fmt.Errorf("ssh %s: %s", m.Name, firstLine(stderr, "connection failed"))
 	}
-	if code != 0 && missingBinary(code, stderr) {
+	if len(args) > 0 && missingBinary(code, stderr, args[0]) {
 		return stdout, stderr, code, &missingBinErr{Machine: m.Name}
 	}
 	return stdout, stderr, code, nil

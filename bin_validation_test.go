@@ -50,7 +50,10 @@ func TestUnsafeBinIsRefusedBeforeEverySSHUse(t *testing.T) {
 		}
 		try("--on ls", runOn("m", "ls", nil))
 		try("attach --on", runOn("m", "attach", []string{"abc"}))
-		try("sync --check", func() error { r := syncOne(Machine{Name: "m", SSH: "m", OS: "linux", Bin: bad}, true, false); return errFromResult(r) }())
+		try("sync --check", func() error {
+			r := syncOne(Machine{Name: "m", SSH: "m", OS: "linux", Bin: bad}, true, false)
+			return errFromResult(r)
+		}())
 		_, err := detectRemote(context.Background(), Machine{Name: "m", SSH: "m", Bin: bad})
 		try("detect", err)
 
