@@ -127,22 +127,45 @@ func remoteBin(m Machine) string {
 }
 
 // checkedBin is remoteBin after a check: the path goes into a remote command
-// line, so it must be a safe word. It is checked before every ssh use.
+// line, so it must be a safe word for that machine's shell. It is checked
+// before every ssh use.
 func checkedBin(m Machine) (string, error) {
 	b := remoteBin(m)
-	if !safePathRe.MatchString(b) {
+	if err := checkSafePath(m.OS, b); err != nil {
 		src := "bin of machine " + m.Name
 		if m.Bin == "" {
 			src = "bin (from AGENTPROXY_REMOTE_BIN)"
 		}
-		return "", fmt.Errorf("unsafe %s %q: use a path with letters, digits and _ . / \\ : + @ ~ - only (no spaces, quotes or shell characters, no leading -)", src, b)
+		return "", fmt.Errorf("unsafe %s %q: %v", src, b, err)
 	}
 	return b, nil
 }
 
-// safePathRe is a word that is safe in a remote command line on any shell and
-// on cmd.exe: no whitespace, quotes or metacharacters, no leading dash.
-var safePathRe = regexp.MustCompile(`^[A-Za-z0-9_./\\:+@~][A-Za-z0-9_./\\:+@~-]*$`)
+// A path that is safe in a remote command line: no whitespace, quotes or
+// metacharacters, no leading dash. A backslash is allowed only for Windows: a
+// POSIX shell eats it (/opt/acme\tools becomes /opt/acmetools).
+var (
+	safePosixPathRe   = regexp.MustCompile(`^[A-Za-z0-9_./:+@~][A-Za-z0-9_./:+@~-]*$`)
+	safeWindowsPathRe = regexp.MustCompile(`^[A-Za-z0-9_./\\:+@~][A-Za-z0-9_./\\:+@~-]*$`)
+)
+
+// checkSafePath checks a path that goes into a command line on a machine with
+// the given OS ("" = unknown, treated as POSIX).
+func checkSafePath(osName, p string) error {
+	if osName == "windows" {
+		if safeWindowsPathRe.MatchString(p) {
+			return nil
+		}
+		return errors.New("use letters, digits and _ . / \\ : + @ ~ - only (no spaces, quotes or shell characters, no leading -)")
+	}
+	if safePosixPathRe.MatchString(p) {
+		return nil
+	}
+	if strings.Contains(p, `\`) {
+		return errors.New(`a backslash is only allowed for a machine with os windows (a POSIX shell removes it); for a Windows machine without --os, pass --os windows`)
+	}
+	return errors.New("use letters, digits and _ . / : + @ ~ - only (no spaces, quotes or shell characters, no leading -)")
+}
 
 // errExit is an error that carries a process exit code. An empty message
 // means the output was already written.
@@ -591,8 +614,10 @@ func machineAdd(args []string) error {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return fmt.Errorf("invalid ssh target %q", m.SSH)
 	}
-	if m.Bin != "" && !safePathRe.MatchString(m.Bin) {
-		return fmt.Errorf("invalid --bin %q: use a path with letters, digits and _ . / \\ : + @ ~ - only (no spaces, quotes or shell characters, no leading -)", m.Bin)
+	if m.Bin != "" {
+		if err := checkSafePath(m.OS, m.Bin); err != nil {
+			return fmt.Errorf("invalid --bin %q: %v", m.Bin, err)
+		}
 	}
 	if m.OS != "" && !validOS(m.OS) {
 		return fmt.Errorf("invalid --os %q: use darwin, linux or windows", m.OS)

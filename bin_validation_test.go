@@ -25,7 +25,7 @@ func TestMachineAddRejectsUnsafeBin(t *testing.T) {
 	if err := cmdMachine([]string{"add", "m", "--os", "linux", "--bin", " fc"}); err == nil {
 		t.Error("--bin ' fc' must be refused")
 	}
-	for _, ok := range []string{"/usr/local/bin/fleet-central", `C:\tools\fleet-central.exe`, "~/bin/fc", "fleet-central", "/opt/fc-1.2/bin/fc_x"} {
+	for _, ok := range []string{"/usr/local/bin/fleet-central", "~/bin/fc", "fleet-central", "/opt/fc-1.2/bin/fc_x"} {
 		if err := cmdMachine([]string{"add", "m", "--os", "linux", "--bin", ok}); err != nil {
 			t.Errorf("--bin %q: %v", ok, err)
 		}

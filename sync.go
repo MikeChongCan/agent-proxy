@@ -44,8 +44,10 @@ func installCmd(osName, v, dir string) (string, error) {
 	if !versionRe.MatchString(v) {
 		return "", fmt.Errorf("bad version %q", v)
 	}
-	if dir != "" && !safePathRe.MatchString(dir) {
-		return "", fmt.Errorf("bad install folder %q", dir)
+	if dir != "" {
+		if err := checkSafePath(osName, dir); err != nil {
+			return "", fmt.Errorf("bad install folder %q: %v", dir, err)
+		}
 	}
 	switch osName {
 	case "windows":

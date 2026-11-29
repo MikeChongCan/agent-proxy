@@ -285,7 +285,7 @@ func TestMissingBinaryMessage(t *testing.T) {
 
 func TestRemoteBinOverride(t *testing.T) {
 	setHome(t)
-	saveMachines([]Machine{{Name: "a", SSH: "a"}, {Name: "b", SSH: "b", Bin: `C:\tmp\fc\fleet-central.exe`}})
+	saveMachines([]Machine{{Name: "a", SSH: "a"}, {Name: "b", SSH: "b", OS: "windows", Bin: `C:\tmp\fc\fleet-central.exe`}})
 	ssh := fakeSSH(t, func(sshCall) sshReply { return sshReply{} })
 	capture(t)
 	t.Setenv("AGENTPROXY_REMOTE_BIN", "/opt/fc/fleet-central")
