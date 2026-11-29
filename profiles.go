@@ -70,7 +70,8 @@ func parseProfiles(b []byte) (map[string]Profile, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("invalid profiles file: %w", err)
 	}
-	if dec.More() {
+	// dec.More() misses a stray } or ]: decode again and require the end
+	if err := dec.Decode(&json.RawMessage{}); err != io.EOF {
 		return nil, errors.New("invalid profiles file: trailing data")
 	}
 	for name, p := range f.Profiles {
@@ -92,9 +93,24 @@ func parseProfiles(b []byte) (map[string]Profile, error) {
 			if path == "" {
 				return nil, fmt.Errorf("invalid profiles file: profile %q env_files %s has no path", name, k)
 			}
+			if !absOrHomePath(path) {
+				// the CLI and the daemon have different working directories
+				return nil, fmt.Errorf("invalid profiles file: profile %q env_files %s: the path must be absolute or start with ~ (got %q)", name, k, path)
+			}
 		}
 	}
 	return f.Profiles, nil
+}
+
+var winDrivePathRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+
+// absOrHomePath says if an env_files path is absolute or starts with ~. Both
+// the Unix and the Windows style pass on every OS, because profiles.json is
+// copied between machines (a path of the wrong OS fails when it is read, with
+// the path in the error).
+func absOrHomePath(p string) bool {
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) ||
+		strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) || winDrivePathRe.MatchString(p)
 }
 
 // loadProfiles returns built-ins merged with the file. A profile in the file

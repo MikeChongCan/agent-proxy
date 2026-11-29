@@ -112,9 +112,13 @@ func randHex(n int) string {
 }
 
 func expandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || (goos == "windows" && strings.HasPrefix(p, `~\`)) {
 		h, _ := os.UserHomeDir()
-		return filepath.Join(h, strings.TrimPrefix(p, "~"))
+		rest := strings.TrimPrefix(p, "~")
+		if goos == "windows" {
+			rest = strings.ReplaceAll(rest, `\`, "/") // Join then uses the OS separator
+		}
+		return filepath.Join(h, rest)
 	}
 	return p
 }
