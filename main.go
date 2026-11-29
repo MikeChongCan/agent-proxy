@@ -238,14 +238,54 @@ func dispatch(cmd string, args []string) error {
 
 // cmdVersion prints the version; --json adds the OS and CPU (sync and
 // machine add read it on the remote side).
+// daemonProbeTimeout is how long `version --json` waits for the daemon.
+var daemonProbeTimeout = time.Second
+
+// probeDaemon asks the daemon for its version. A daemon that is not running
+// (no socket, connection refused) is ("", nil); a probe that failed (timeout,
+// bad answer) is an error, so a stale daemon is never mistaken for none.
+func probeDaemon(ctx context.Context) (string, error) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://agentproxy/v1/health", nil)
+	resp, err := newClient().hc.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("no answer in %s", daemonProbeTimeout)
+		}
+		// a socket path that is too long cannot have a daemon behind it
+		if noDaemon(err) || checkSockPath(absSockPath()) != nil {
+			return "", nil
+		}
+		return "", fmt.Errorf("probe failed: %v", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var h daemonHealth
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &h) != nil || h.Version == "" {
+		return "", fmt.Errorf("bad health answer (HTTP %d)", resp.StatusCode)
+	}
+	return h.Version, nil
+}
+
+// noDaemon says that a dial error means nothing is listening.
+func noDaemon(err error) bool {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "connection refused") || strings.Contains(s, "no such file or directory") ||
+		strings.Contains(s, "cannot find the file") || strings.Contains(s, "actively refused")
+}
+
 func cmdVersion(args []string) error {
 	for _, a := range args {
 		if a == "--json" || a == "-json" {
 			rv := RemoteVersion{Version: version, OS: runtime.GOOS, Arch: runtime.GOARCH}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), daemonProbeTimeout)
 			defer cancel()
-			if h, err := newClient().health(ctx); err == nil {
-				rv.Daemon = h.Version
+			v, err := probeDaemon(ctx)
+			rv.Daemon = v
+			if err != nil {
+				rv.DaemonError = err.Error()
 			}
 			return printJSON(rv)
 		}

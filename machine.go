@@ -658,10 +658,15 @@ type RemoteVersion struct {
 	// Daemon is the version of the running daemon on that machine ("" if none).
 	// The binary on disk can be new while the daemon still runs the old one.
 	Daemon string `json:"daemon"`
+	// DaemonError is set when the daemon probe failed (timeout, bad answer):
+	// that is not the same as "no daemon running".
+	DaemonError string `json:"daemon_error,omitempty"`
 }
 
-// detectRemote runs `fleet-central version --json` on a machine, directly
-// (not through __exec, so it also works with an older binary).
+// detectRemote runs `fleet-central version --json` on a machine. A machine
+// with an env is probed through __exec, which sets that env first: the daemon
+// that spawns use is the one that must be probed. A machine without env is
+// called directly, so it also works with an older binary that has no __exec.
 func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return RemoteVersion{}, fmt.Errorf("bad ssh target %q", m.SSH)
@@ -670,7 +675,13 @@ func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 	if err != nil {
 		return RemoteVersion{}, err
 	}
-	so, se, code, err := sshRun(ctx, m, nil, bin, "version", "--json")
+	var so, se []byte
+	var code int
+	if len(m.Env) > 0 {
+		so, se, code, err = sshExec(ctx, m, []string{"version", "--json"}, nil)
+	} else {
+		so, se, code, err = sshRun(ctx, m, nil, bin, "version", "--json")
+	}
 	if err != nil {
 		return RemoteVersion{}, err
 	}

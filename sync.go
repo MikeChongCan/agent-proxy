@@ -88,7 +88,10 @@ func binDir(bin string) string {
 // staleDaemon is the drift note for a running daemon that is not this
 // release: the new binary is on disk but the old daemon still serves. sync
 // never restarts it, because that would kill its sessions.
-func staleDaemon(daemon string) string {
+func staleDaemon(daemon, probeErr string) string {
+	if probeErr != "" {
+		return fmt.Sprintf("(daemon probe failed: %s)", probeErr)
+	}
 	if daemon == "" || daemon == version {
 		return ""
 	}
@@ -182,7 +185,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 		have = "none"
 	}
 	if !missing && v.Version == version {
-		if note := staleDaemon(v.Daemon); note != "" {
+		if note := staleDaemon(v.Daemon, v.DaemonError); note != "" {
 			r.say("ok %s %s", version, note)
 			r.Bad = true
 		} else {
@@ -222,7 +225,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 			r.Bad = true
 			return r
 		}
-		if note := staleDaemon(nv.Daemon); note != "" {
+		if note := staleDaemon(nv.Daemon, nv.DaemonError); note != "" {
 			r.say("updated %s -> %s %s", have, version, note)
 			r.Bad = true
 		} else {
