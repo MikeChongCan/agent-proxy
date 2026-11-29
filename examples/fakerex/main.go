@@ -1,8 +1,8 @@
 // fakerex is a stand-in for Rex: a WebSocket server that accepts the
-// agent-proxy uplink, prints events/output, and lets you type commands.
+// fleet-central uplink, prints events/output, and lets you type commands.
 //
 //	go run ./examples/fakerex -addr 127.0.0.1:9000
-//	agent-proxy serve --rex ws://127.0.0.1:9000/agents
+//	fleet-central serve --rex ws://127.0.0.1:9000/agents
 //
 // Then type lines on fakerex's stdin, e.g.
 //

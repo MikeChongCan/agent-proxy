@@ -1,23 +1,23 @@
--- agent-proxy actions for Rex.
+-- fleet-central actions for Rex.
 --
 -- Install: add this line to ~/.config/rex/init.lua, then run `rex config reload`:
 --
---   dofile("/path/to/agent-proxy/rex/agent-proxy.lua")
+--   dofile("/path/to/fleet-central/rex/agent-proxy.lua")
 --
 -- Actions (run them from the Rex action list, a key binding, or `rex do NAME`):
---   agentproxy_open  pick a session, open it in Rex (`agent-proxy open <id> --in rex`)
---   agentproxy_new   pick claude, codex or shell, start it (`agent-proxy spawn --mirror rex`)
---   agentproxy_kill  pick a session, kill it (`agent-proxy kill <id>`)
+--   agentproxy_open  pick a session, open it in Rex (`fleet-central open <id> --in rex`)
+--   agentproxy_new   pick claude, codex or shell, start it (`fleet-central spawn --mirror rex`)
+--   agentproxy_kill  pick a session, kill it (`fleet-central kill <id>`)
 --
 -- Each action also takes its choice as an argument, which skips the picker:
 --   rex do agentproxy_open id=s1a2b3c4d5
 --   rex do agentproxy_new agent=codex cwd=/path/to/repo
 --   rex do agentproxy_kill id=s1a2b3c4d5
 --
--- Rex runs programs with its own PATH. If it cannot find agent-proxy, set
+-- Rex runs programs with its own PATH. If it cannot find fleet-central, set
 -- AGENTPROXY_BIN for the Rex server, or set agentproxy.bin after dofile:
---   local agentproxy = dofile("/path/to/agent-proxy/rex/agent-proxy.lua")
---   agentproxy.bin = "/Users/me/.local/bin/agent-proxy"
+--   local agentproxy = dofile("/path/to/fleet-central/rex/agent-proxy.lua")
+--   agentproxy.bin = "/Users/me/.local/bin/fleet-central"
 
 local M = {}
 
@@ -30,10 +30,10 @@ local function nonempty(v)
   return nil
 end
 
-M.bin = nonempty(os.getenv("AGENTPROXY_BIN")) or "agent-proxy"
+M.bin = nonempty(os.getenv("AGENTPROXY_BIN")) or "fleet-central"
 
--- run runs agent-proxy with args and returns its stdout. It raises an error
--- with agent-proxy's message when the command fails.
+-- run runs fleet-central with args and returns its stdout. It raises an error
+-- with fleet-central's message when the command fails.
 local function run(args)
   local argv = { M.bin }
   for _, a in ipairs(args) do
@@ -41,11 +41,11 @@ local function run(args)
   end
   local r = rex.exec(argv)
   if r == nil then
-    error("agent-proxy: cannot run " .. M.bin .. " (set AGENTPROXY_BIN)", 0)
+    error("fleet-central: cannot run " .. M.bin .. " (set AGENTPROXY_BIN)", 0)
   end
   if not r.ok then
     local msg = nonempty(r.stderr) or nonempty(r.stdout) or ("exit code " .. tostring(r.code))
-    error("agent-proxy " .. args[1] .. ": " .. msg, 0)
+    error("fleet-central " .. args[1] .. ": " .. msg, 0)
   end
   return r.stdout
 end
@@ -68,7 +68,7 @@ local function pick(title, items)
     r = r[1] or r.id
   end
   if r == nil or r == "" then
-    error("agent-proxy: nothing picked", 0)
+    error("fleet-central: nothing picked", 0)
   end
   return r
 end
@@ -76,7 +76,7 @@ end
 local function pick_session(title)
   local list = live_sessions()
   if #list == 0 then
-    error("agent-proxy: no running sessions", 0)
+    error("fleet-central: no running sessions", 0)
   end
   local items = {}
   for _, s in ipairs(list) do
@@ -98,29 +98,29 @@ local agents = {
 
 rex.action({
   name = "agentproxy_open",
-  title = "agent-proxy: open session",
-  description = "Pick an agent-proxy session and open it in Rex.",
+  title = "fleet-central: open session",
+  description = "Pick an fleet-central session and open it in Rex.",
   args = { id = "string" },
   run = function(ctx, args)
-    local id = nonempty(args and args.id) or pick_session("Open agent-proxy session")
+    local id = nonempty(args and args.id) or pick_session("Open fleet-central session")
     return { result = run({ "open", id, "--in", "rex" }) }
   end,
 })
 
 rex.action({
   name = "agentproxy_new",
-  title = "agent-proxy: new session",
-  description = "Start Claude Code, Codex or a shell in agent-proxy and open it in Rex.",
+  title = "fleet-central: new session",
+  description = "Start Claude Code, Codex or a shell in fleet-central and open it in Rex.",
   args = { agent = "string", cwd = "string" },
   run = function(ctx, args)
-    local agent = nonempty(args and args.agent) or pick("New agent-proxy session", {
+    local agent = nonempty(args and args.agent) or pick("New fleet-central session", {
       { id = "claude", title = "Claude Code" },
       { id = "codex", title = "Codex" },
       { id = "shell", title = "Shell" },
     })
     local cmd = agents[agent]
     if cmd == nil then
-      error("agent-proxy: unknown agent " .. agent .. " (use claude, codex or shell)", 0)
+      error("fleet-central: unknown agent " .. agent .. " (use claude, codex or shell)", 0)
     end
     local spawn = { "spawn", "--mirror", "rex", "--origin", "rex",
       "--cwd", nonempty(args and args.cwd) or nonempty(os.getenv("HOME")) or "/", "--" }
@@ -134,11 +134,11 @@ rex.action({
 
 rex.action({
   name = "agentproxy_kill",
-  title = "agent-proxy: kill session",
-  description = "Pick an agent-proxy session and kill it.",
+  title = "fleet-central: kill session",
+  description = "Pick an fleet-central session and kill it.",
   args = { id = "string" },
   run = function(ctx, args)
-    local id = nonempty(args and args.id) or pick_session("Kill agent-proxy session")
+    local id = nonempty(args and args.id) or pick_session("Kill fleet-central session")
     run({ "kill", id })
     return { killed = id }
   end,

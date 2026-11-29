@@ -1,4 +1,4 @@
-/agent-proxy
+/fleet-central
 /dist/
 *.test
 .DS_Store

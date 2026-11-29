@@ -2,35 +2,35 @@ id = "agentproxy"
 name = "agentproxy"
 version = "0.1.0"
 min_herdr_version = "0.9.5"
-description = "Run coding agents inside agent-proxy so herdr, herdr-core and Rex share the same live terminal."
+description = "Run coding agents inside fleet-central so herdr, herdr-core and Rex share the same live terminal."
 platforms = ["macos", "linux"]
 
-# Make sure the agent-proxy daemon is up whenever herdr starts.
+# Make sure the fleet-central daemon is up whenever herdr starts.
 # Sessions Rex spawns are auto-opened as herdr tabs (--mirror herdr).
 [[startup]]
 command = ["sh", "scripts/start.sh"]
 
 [[actions]]
 id = "new-claude"
-title = "agent-proxy: new Claude Code session"
+title = "fleet-central: new Claude Code session"
 contexts = ["workspace"]
 command = ["sh", "scripts/new.sh", "claude"]
 
 [[actions]]
 id = "new-codex"
-title = "agent-proxy: new Codex session"
+title = "fleet-central: new Codex session"
 contexts = ["workspace"]
 command = ["sh", "scripts/new.sh", "codex"]
 
 [[actions]]
 id = "new-shell"
-title = "agent-proxy: new shared shell"
+title = "fleet-central: new shared shell"
 contexts = ["workspace"]
 command = ["sh", "scripts/new.sh"]
 
 [[panes]]
 id = "sessions"
-title = "agent-proxy sessions"
+title = "fleet-central sessions"
 placement = "popup"
 width = "70%"
 height = "50%"

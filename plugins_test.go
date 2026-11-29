@@ -565,7 +565,7 @@ func TestReporterHerdrSeqResumeAndRelease(t *testing.T) {
 		}
 		last = seq
 		if i < len(calls)-1 {
-			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- agent-proxy attach --sock /tmp/ap.sock s0123456789") &&
+			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- fleet-central attach --sock /tmp/ap.sock s0123456789") &&
 				!strings.HasSuffix(strings.Join(c, " "), "-- /bin/ap attach --sock /tmp/ap.sock s0123456789") {
 				t.Fatalf("report without resume command: %v", c)
 			}

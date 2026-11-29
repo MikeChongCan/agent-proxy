@@ -12,7 +12,7 @@ import (
 	"github.com/MikeChongCan/fleet-central/internal/ws"
 )
 
-// Rex uplink: agent-proxy dials OUT to Rex over WebSocket and multiplexes every
+// Rex uplink: fleet-central dials OUT to Rex over WebSocket and multiplexes every
 // session on one connection. See README "Rex protocol".
 //
 //   proxy → Rex   {"type":"hello","host":..,"version":..,"sessions":[...]}
