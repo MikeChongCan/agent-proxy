@@ -100,3 +100,33 @@ func TestEnvIsCaseInsensitiveOnWindows(t *testing.T) {
 		t.Errorf("PATH: %d entries, last %q", n, v)
 	}
 }
+
+// Round 2, S10: removals apply after the defaults childEnv adds (TERM, COLORTERM).
+func TestUnsetAlsoRemovesDefaults(t *testing.T) {
+	setHome(t)
+	t.Setenv("TERM", "screen")
+	m := newFakeManager(t)
+	pl := fakeStart(t, nil)
+	for _, tc := range []struct {
+		inheritedTerm string
+		unset         []string
+	}{{"screen", []string{"TERM", "COLORTERM"}}, {"dumb", []string{"TERM"}}, {"", []string{"COLORTERM"}}} {
+		t.Setenv("TERM", tc.inheritedTerm)
+		if _, err := m.Spawn(SpawnOpts{Cmd: []string{"x"}, Cwd: "/work", Unset: tc.unset}); err != nil {
+			t.Fatal(err)
+		}
+		c := pl.last(t)
+		for _, k := range tc.unset {
+			if n, v := envCount(c.env, k, false); n != 0 {
+				t.Errorf("unset %v (TERM=%q): %s=%q is in the child env", tc.unset, tc.inheritedTerm, k, v)
+			}
+		}
+		// without unset the defaults are still there
+		if _, err := m.Spawn(SpawnOpts{Cmd: []string{"x"}, Cwd: "/work"}); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := envCount(pl.last(t).env, "TERM", false); n != 1 { // also for an inherited TERM=dumb
+			t.Errorf("default TERM count = %d", n)
+		}
+	}
+}

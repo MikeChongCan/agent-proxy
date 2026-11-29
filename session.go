@@ -1117,25 +1117,34 @@ func childEnv(o SpawnOpts, id string) []string {
 	var env []string
 	has := map[string]bool{}
 	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
+		k, v, _ := strings.Cut(kv, "=")
 		if drop(key(k)) || unset[key(k)] || over[key(k)] {
 			continue
+		}
+		if k == "TERM" && v == "dumb" {
+			continue // replaced by the default below
 		}
 		has[k] = true
 		env = append(env, kv)
 	}
-	if !has["TERM"] || os.Getenv("TERM") == "dumb" {
+	if !has["TERM"] && !over[key("TERM")] {
 		env = append(env, "TERM=xterm-256color")
 	}
-	if !has["COLORTERM"] {
+	if !has["COLORTERM"] && !over[key("COLORTERM")] {
 		env = append(env, "COLORTERM=truecolor")
 	}
 	env = append(env, "AGENTPROXY_SESSION="+o.Name, "AGENTPROXY_SESSION_ID="+id)
 	for _, k := range sortedKeys(o.Env) {
-		if !removed(k) {
-			env = append(env, k+"="+o.Env[k])
+		env = append(env, k+"="+o.Env[k])
+	}
+	// removals come last, so they also remove the defaults added above
+	kept := env[:0]
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); !removed(k) {
+			kept = append(kept, kv)
 		}
 	}
+	env = kept
 	return env
 }
 
