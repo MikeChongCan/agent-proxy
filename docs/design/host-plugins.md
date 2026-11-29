@@ -1,6 +1,6 @@
 # Design: agentproxy as an hc and Rex plugin
 
-Issue: #1. Revision 3 (after sol-loop rounds 1–2: Sol S1–S16, agy G1–G15). Platforms: macOS, Linux; hc
+Issue: #1. Revision 4 (after sol-loop rounds 1–3: Sol S1–S18, agy G1–G15). Platforms: macOS, Linux; hc
 parts also on Windows.
 
 ## 1. Problem
@@ -44,7 +44,8 @@ session. This is the current behavior. A test now locks it in.
 
 ### 3.2 Bind by session ID (D6)
 - Generated viewer and resume commands are always `<abs agentproxy> attach --sock <daemon's effective socket> <id>`,
-  so a host's own `AGENTPROXY_SOCK`/`AGENTPROXY_HOME` cannot point the viewer at another daemon. The `env`
+  so a host's own `AGENTPROXY_SOCK`/`AGENTPROXY_HOME` cannot point the viewer at another daemon. The daemon
+  makes the socket path absolute at startup, because viewers run in the session's cwd. The `env`
   wrapper is removed, so `agentproxy` stays the first word for herdr.
 - Names shaped like an ID (`^s[0-9a-f]{10}$`) are rejected, so a name can never capture an ID lookup.
 - `attachSession` sets the reporter's session to `hello.session.id`. `cmdRun`, `cmdPick`, `cmdHerdrOpen`,
@@ -91,7 +92,9 @@ on when `HERDR_PANE_ID` is set.
 - **Safe boundary.** The client runs a minimal escape-sequence state machine over every byte it writes to
   stdout (ground, ESC, CSI, OSC, DCS/SOS/PM/APC, string-terminator). It writes a synthetic OSC only in the
   ground state. Otherwise it holds the OSC (keeping only the newest one) and writes it as soon as the stream
-  returns to ground. This covers the replay boundary and live updates during long sequences.
+  returns to ground. This covers the replay boundary and live updates during long sequences. The same
+  machine sees each raw OSC 7501 record that the child sends. When one completes, any held synthetic OSC is
+  dropped, because the child's record is newer.
 - On the initial `status`:
   - `source=osc` with osc: write that raw payload once, so the host sees the child's rich record (D3).
   - `source=heuristic`: write `state=<s>:app=<agent>`.
@@ -127,7 +130,9 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
 - When a subscriber becomes the owner (it types, attaches while no one has typed, or the owner leaves), its
   stored size is applied **before** its input is written.
 - A resize from a non-owner is only stored.
-- Every subscriber removal (`Detach` and overflow `dropLocked`) re-elects the owner.
+- Every subscriber removal (`Detach` and overflow `dropLocked`) re-elects the owner. The PTY output loop
+  never waits on `sizeMu`: an overflow removal starts re-election in its own goroutine, so a blocked input
+  write cannot stop the daemon from draining the child's output.
 - A `sizeMu` serializes election, `SetSize`, the redraw nudge **and the input write that caused the
   election**, so A's input cannot land at B's size and a stale resize cannot land after a handoff. Nothing is
   applied after exit.
@@ -140,7 +145,9 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   API, `/v1/rpc` and the uplink, because it launches host programs.
 - `--in` is required. Exited sessions are rejected. The result is one entry per target: `{target, action:
   created|exists|focused, error?}`.
-- `herdr-open` becomes an alias for `open --in herdr`.
+- `herdr-open` becomes an alias for `open --in herdr`. If the running daemon is older and has no `open`
+  endpoint (404), `herdr-open` and `pick --herdr` fall back to the old local path. `open` itself then
+  fails with "daemon too old: restart it (agentproxy serve --daemon after stopping the old one)".
 - Spawn-time mirrors call the same code with `focus=false`, except for the herdr plugin's own "new"
   action (`--origin herdr-plugin`), which keeps focus as today. `open` uses `focus=true`.
 - One mutex per target serializes lookup and create in the daemon (mirror and `open` in the same process).
@@ -154,8 +161,11 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
      (another hc client won a race), retry once with `ap-<id>` (14 characters). Then report the error.
 - **Rex.**
   1. Find the Rex session by label **or full session ID** (`--rex-session`, default `agentproxy`).
-  2. Look in `rex window ls --json` for a block labeled `agentproxy:<id>`. It counts only if
-     `com.superlogical.terminal.process` shows a running child. A dead match is closed (`block.close`).
+  2. Look in `rex window ls --json` for a block labeled `agentproxy:<id>`. Use
+     `com.superlogical.terminal.process` to classify it:
+     - A running child: live.
+     - No child but a `last_exit`: dead. A dead match is closed (`block.close`).
+     - Neither (still starting): treated as live.
      For a live match: with focus on, focus its window and return `focused`. With focus off, return `exists`.
   3. Otherwise call `session.new_window` with `window_label=<name>`, block label `agentproxy:<id>`, flavor
      terminal shell, `shell: none`, the attach command, the session's cwd, and `focus`.
@@ -203,6 +213,11 @@ Unit tests (CI on Linux, macOS and Windows; host CLIs are faked through `runCmd`
   - A heuristic update that arrives during a split sequence is also delayed.
   - A status event is ordered with the bytes around it.
 - **Scanner splits:** between `ESC` and `]`, and between `ESC` and `\`.
+- **Stale snapshot:** an old snapshot is held while a newer child OSC 7501 is split across the replay and
+  live output. The held OSC is dropped when the child's record completes.
+- **Overflow:** the owner overflows while an input write is blocked. Output keeps draining.
+- **Paths:** a relative `AGENTPROXY_SOCK` gives an absolute `--sock` in viewer argv.
+- **Old daemon:** `herdr-open` falls back when `open` returns 404.
 - **Reporter:** never `unknown`; `REX_BLOCK` enables OSC; no OSC on live `source=osc`; snapshot raw replay;
   herdr seq strictly increasing across report and release; every report carries the resume command; release
   on exit and on detach.
@@ -226,7 +241,8 @@ Unit tests (CI on Linux, macOS and Windows; host CLIs are faked through `runCmd`
   - hc: a conflict on both names gives a retry with `ap-<id>`.
   - Rex: an existing block label gives focus, not a new window.
   - Rex: a same-name window with another ID gives a new window.
-  - Rex: a live match with focus=false gives `exists`; a dead match is closed and replaced.
+  - Rex: a live match with focus=false gives `exists`; a dead match is closed and replaced; a starting
+    match (no child, no exit) is kept.
   - Rex: a configured full session ID is accepted; the cwd is passed.
   - A mirror gets focus=false; a herdr-plugin spawn keeps focus.
   - An exited session is rejected.
