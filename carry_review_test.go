@@ -1,9 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -188,5 +193,75 @@ func TestCarryNameStaysWithin32Chars(t *testing.T) {
 			t.Fatalf("name %q handed out twice", n)
 		}
 		taken[n] = true
+	}
+}
+
+// Round 2: the daemon resolves profiles, not the CLI. AGENTPROXY_SOCK may
+// point to a daemon with another AGENTPROXY_HOME, so the CLI's own profiles
+// file says nothing about it.
+func TestCarryLeavesProfileToTheDaemon(t *testing.T) {
+	setHome(t) // the CLI's home has no profiles file
+	var mu sync.Mutex
+	var posted []SpawnOpts
+	var old atomic.Bool // an old daemon has no features
+	useHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case p == "/v1/health":
+			if old.Load() {
+				w.Write([]byte(`{"ok":true,"version":"v9"}`))
+			} else {
+				w.Write([]byte(`{"ok":true,"version":"v9","features":["profiles","account","unset"]}`))
+			}
+		case p == "/v1/sessions/old":
+			w.Write([]byte(`{"id":"s1","name":"old","profile":"daemonprof","cwd":"/work","cmd":["x"]}`))
+		case p == "/v1/sessions/old/text":
+			w.Write([]byte("tail\n"))
+		case p == "/v1/sessions" && r.Method == "GET":
+			w.Write([]byte(`[{"id":"s1","name":"old"}]`))
+		case p == "/v1/sessions" && r.Method == "POST":
+			b, _ := io.ReadAll(r.Body)
+			var o SpawnOpts
+			json.Unmarshal(b, &o)
+			if o.Profile == "rejected" { // the daemon's own answer
+				w.WriteHeader(400)
+				w.Write([]byte(`{"error":"no profile \"rejected\" (see: fleet-central profile ls)"}`))
+				return
+			}
+			mu.Lock()
+			posted = append(posted, o)
+			mu.Unlock()
+			w.Write([]byte(`{"id":"s2","name":"` + o.Name + `"}`))
+		case strings.HasSuffix(p, "/wait"):
+			w.Write([]byte(`{"id":"s2"}`))
+		default:
+			w.Write([]byte(`{}`))
+		}
+	}))
+	capture(t)
+	if err := cmdCarry([]string{"old", "--name", "n1"}); err != nil {
+		t.Fatalf("profile only the daemon knows: %v", err)
+	}
+	if len(posted) != 1 || posted[0].Profile != "daemonprof" {
+		t.Errorf("spawn: %+v", posted)
+	}
+	if err := cmdCarry([]string{"old", "--name", "n2", "--profile", "other-on-daemon"}); err != nil {
+		t.Fatalf("--profile only the daemon knows: %v", err)
+	}
+	if len(posted) != 2 || posted[1].Profile != "other-on-daemon" {
+		t.Errorf("spawn: %+v", posted)
+	}
+	// the daemon's rejection comes through, and leaves no transcript
+	before := len(carryFiles(t))
+	if err := cmdCarry([]string{"old", "--name", "n3", "--profile", "rejected"}); err == nil || !strings.Contains(err.Error(), "no profile") {
+		t.Errorf("daemon rejection: %v", err)
+	}
+	if len(carryFiles(t)) != before {
+		t.Errorf("a transcript is left after a rejected spawn: %v", carryFiles(t))
+	}
+	// the old-daemon feature check stays
+	old.Store(true)
+	if err := cmdCarry([]string{"old", "--name", "n4"}); err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Errorf("old daemon: %v", err)
 	}
 }

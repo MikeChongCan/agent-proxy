@@ -143,11 +143,9 @@ func cmdCarry(args []string) error {
 	default:
 		o.Cmd = info.Cmd
 	}
-	if o.Profile != "" {
-		if _, err := resolveProfile(o.Profile); err != nil {
-			return err
-		}
-	}
+	// The profile is not checked here: the daemon resolves it from its own
+	// profiles file (AGENTPROXY_SOCK may point to a daemon with another
+	// AGENTPROXY_HOME) and rejects an unknown one; then the transcript is removed.
 	// The old account goes with the old profile only: a new profile may use
 	// another login (and another config dir).
 	acct := *account
