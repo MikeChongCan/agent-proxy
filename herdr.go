@@ -46,6 +46,12 @@ func splitTargets(list string) []string {
 // `agentproxy attach --sock <socket> <id>`, so it binds to this daemon and
 // this session, never to a name.
 func (m *Manager) Open(s *Session, targets []string, focus bool) []OpenResult {
+	return m.OpenWith(s, targets, focus, "")
+}
+
+// OpenWith is Open with the caller's herdr socket (HERDR_SOCKET_PATH), so a
+// herdr tab lands in the caller's herdr session. "" uses the daemon's own.
+func (m *Manager) OpenWith(s *Session, targets []string, focus bool, herdrSock string) []OpenResult {
 	info := s.Info()
 	var res []OpenResult
 	for _, t := range targets {
@@ -60,7 +66,7 @@ func (m *Manager) Open(s *Session, targets []string, focus bool) []OpenResult {
 			case "rex":
 				r.Action, err = rexOpen(m.cfg.RexBin, m.cfg.RexSession, m.cfg.Self, m.sock(), info, focus)
 			case "herdr":
-				r.Action, err = herdrOpen(m.cfg.HerdrBin, m.cfg.Self, m.sock(), info, focus)
+				r.Action, err = herdrOpen(m.cfg.HerdrBin, m.cfg.Self, m.sock(), herdrSock, info, focus)
 			default:
 				err = fmt.Errorf("unknown target %q (use hc, rex or herdr)", t)
 			}
@@ -130,6 +136,24 @@ var runOut = func(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).Output()
 }
 
+// runEnv runs a host CLI with extra environment (KEY=VALUE). out=true
+// returns only stdout. With no extra environment it is runOut or runCmd.
+// Tests replace it.
+var runEnv = func(env []string, out bool, name string, args ...string) ([]byte, error) {
+	if len(env) == 0 {
+		if out {
+			return runOut(name, args...)
+		}
+		return runCmd(name, args...)
+	}
+	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), env...)
+	if out {
+		return cmd.Output()
+	}
+	return cmd.CombinedOutput()
+}
+
 // ---------- hc (herdr-core) ----------
 
 const hcLabel = "agentproxy.session"
@@ -150,11 +174,12 @@ func hcOpen(bin, self, sock string, info *SessionInfo) (string, error) {
 				State string `json:"state"`
 			} `json:"terminals"`
 		}
-		if json.Unmarshal(out, &ls) == nil {
-			for _, t := range ls.Terminals {
-				if t.State == "live" {
-					return "exists", nil
-				}
+		if err := json.Unmarshal(out, &ls); err != nil {
+			return "", fmt.Errorf("hc ls: bad JSON: %v", err)
+		}
+		for _, t := range ls.Terminals {
+			if t.State == "live" {
+				return "exists", nil
 			}
 		}
 	} else {
@@ -275,7 +300,12 @@ func rexOpen(bin, session, self, sock string, info *SessionInfo, focus bool) (st
 		return "", err
 	}
 	for _, b := range blocks {
-		switch rexBlockState(bin, sid, b) {
+		state, err := rexBlockState(bin, sid, b)
+		if err != nil {
+			return "", err
+		}
+		switch state {
+		case "gone": // closed since the window list
 		case "dead":
 			req, _ := json.Marshal(map[string]any{"block_id": b})
 			if out, err := runCmd(bin, "api", "call", "-s", sid, "block.close", string(req)); err != nil {
@@ -331,29 +361,35 @@ func rexFindBlocks(bin, sid, label string) ([]string, error) {
 	return ids, nil
 }
 
-// rexBlockState classifies a terminal block: "live" (a running child),
-// "dead" (no child but a last_exit) or "starting" (neither).
-func rexBlockState(bin, sid, block string) string {
+// rexBlockState classifies a terminal block from a good process reply:
+// "live" (a running child), "dead" (no child but a last_exit) or "starting"
+// (neither). A block Rex reports as not found is "gone". Any other probe
+// failure is an error.
+func rexBlockState(bin, sid, block string) (string, error) {
 	req, _ := json.Marshal(map[string]any{"block_id": block, "args": map[string]any{}})
 	out, err := runOut(bin, "api", "call", "-s", sid, "com.superlogical.terminal.process", string(req))
 	if err != nil {
-		return "starting" // cannot tell: keep it
+		err = errDetail(err)
+		if msg := err.Error(); strings.Contains(msg, "block not found") || strings.Contains(msg, "code=not_found") {
+			return "gone", nil
+		}
+		return "", fmt.Errorf("rex terminal.process %s: %w", block, err)
 	}
 	var p struct {
 		Child    json.RawMessage `json:"child"`
 		LastExit json.RawMessage `json:"last_exit"`
 	}
-	if json.Unmarshal(out, &p) != nil {
-		return "starting"
+	if err := json.Unmarshal(out, &p); err != nil {
+		return "", fmt.Errorf("rex terminal.process %s: bad JSON: %v", block, err)
 	}
 	present := func(r json.RawMessage) bool { return len(r) > 0 && string(r) != "null" }
 	switch {
 	case present(p.Child):
-		return "live"
+		return "live", nil
 	case present(p.LastExit):
-		return "dead"
+		return "dead", nil
 	}
-	return "starting"
+	return "starting", nil
 }
 
 // ---------- herdr ----------
@@ -363,7 +399,10 @@ func rexBlockState(bin, sid, block string) string {
 //
 //	herdr tab create --label NAME --cwd DIR [--focus|--no-focus]  → .result.root_pane.pane_id
 //	herdr pane run <pane_id> "agentproxy attach --sock S ID"
-func herdrOpen(bin, self, sock string, info *SessionInfo, focus bool) (string, error) {
+//
+// herdrSock, when set, is the caller's HERDR_SOCKET_PATH: both commands run
+// with it, so the tab lands in the caller's herdr session.
+func herdrOpen(bin, self, sock, herdrSock string, info *SessionInfo, focus bool) (string, error) {
 	if bin == "" {
 		bin = herdrBin()
 	}
@@ -378,7 +417,11 @@ func herdrOpen(bin, self, sock string, info *SessionInfo, focus bool) (string, e
 	} else {
 		args = append(args, "--no-focus")
 	}
-	out, err := runOut(bin, args...)
+	var env []string
+	if herdrSock != "" {
+		env = []string{"HERDR_SOCKET_PATH=" + herdrSock}
+	}
+	out, err := runEnv(env, true, bin, args...)
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w", bin, strings.Join(args, " "), errDetail(err))
 	}
@@ -386,7 +429,7 @@ func herdrOpen(bin, self, sock string, info *SessionInfo, focus bool) (string, e
 	if pane == "" {
 		return "", fmt.Errorf("could not find pane_id in herdr output: %s", out)
 	}
-	if out, err := runCmd(bin, "pane", "run", pane, shellJoin(attachArgv(attachCmdName(self), sock, info.ID))); err != nil {
+	if out, err := runEnv(env, false, bin, "pane", "run", pane, shellJoin(attachArgv(attachCmdName(self), sock, info.ID))); err != nil {
 		return "", fmt.Errorf("herdr pane run: %w: %s", err, out)
 	}
 	return "created", nil

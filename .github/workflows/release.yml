@@ -33,7 +33,7 @@ jobs:
             CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath \
               -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "dist/$name/agentproxy.exe" .
             cp README.md "dist/$name/"
-            cp -R rex skills "dist/$name/"
+            cp -R skills "dist/$name/" # no rex/: the Rex mirror is unix-only
             (cd dist && zip -qr "$name.zip" "$name")
           done
           (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)

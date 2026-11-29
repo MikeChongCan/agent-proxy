@@ -137,6 +137,8 @@ Per subscriber: `passive`, `cols`, `rows`, `attachSeq`, `typedSeq`, from a monot
   election**, so A's input cannot land at B's size and a stale resize cannot land after a handoff. Nothing is
   applied after exit.
 - The HTTP `POST /resize` (API client, no subscriber) sets the size directly and does not change ownership.
+  The size is applied again only when the owner resizes or the owner changes, so a non-owner's resize or
+  detach does not undo it.
 - The non-owner view shows output formatted for the owner's size. That is documented.
 
 ### 3.7 `agentproxy open NAME|ID --in hc,rex,herdr` (D9, D10)

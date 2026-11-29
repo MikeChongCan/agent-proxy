@@ -104,7 +104,8 @@ or the Rex uplink, because it starts host programs. It prints one line per host:
 hc and Rex find a view by the session ID (hc label `agentproxy.session=<id>`, Rex block
 label `agentproxy:<id>`), so `open` twice does not make a second view. herdr has no label
 lookup, so `open --in herdr` always makes a new tab. `herdr-open NAME` is the same as
-`open NAME --in herdr`. Exited sessions are rejected. If the running daemon is older and
+`open NAME --in herdr`. The tab opens in the caller's herdr session (`HERDR_SOCKET_PATH`
+is sent to the daemon). Exited sessions are rejected. If the running daemon is older and
 has no `open`, restart it (`herdr-open` and `pick --herdr` then fall back to the old way).
 
 Every view runs `/abs/path/agentproxy attach --sock <daemon socket> <session id>`, so a
@@ -348,7 +349,7 @@ It writes these only between escape sequences, never inside one, and never `unkn
   Replies a terminal sends on its own (cursor position, device attributes, focus in/out,
   OSC and DCS answers) do not count as typing; arrow keys and all other keys do. Attaching
   nudges a SIGWINCH so full-screen TUIs redraw. `POST /v1/sessions/{id}/resize` sets the size
-  directly.
+  directly; that size stays until the owner resizes or another client becomes the owner.
 * **`text`** is an approximation (escape codes stripped), not a rendered screen. If Rex needs
   an exact screen, feed the raw stream into a VT emulator on the Rex side.
 * `submit:true` sends the text, waits 80 ms, then sends Enter, so TUIs don't treat it as a paste.

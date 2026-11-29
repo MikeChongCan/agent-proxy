@@ -20,7 +20,17 @@
 --   agentproxy.bin = "/Users/me/.local/bin/agentproxy"
 
 local M = {}
-M.bin = os.getenv("AGENTPROXY_BIN") or "agentproxy"
+
+-- nonempty returns v when it is a non-empty string, else nil. In Lua ""
+-- is true, so `v or default` alone keeps an empty value.
+local function nonempty(v)
+  if type(v) == "string" and v ~= "" then
+    return v
+  end
+  return nil
+end
+
+M.bin = nonempty(os.getenv("AGENTPROXY_BIN")) or "agentproxy"
 
 -- run runs agentproxy with args and returns its stdout. It raises an error
 -- with agentproxy's message when the command fails.
@@ -34,8 +44,8 @@ local function run(args)
     error("agentproxy: cannot run " .. M.bin .. " (set AGENTPROXY_BIN)", 0)
   end
   if not r.ok then
-    local msg = r.stderr ~= "" and r.stderr or r.stdout
-    error("agentproxy " .. args[1] .. ": " .. (msg or ("exit code " .. tostring(r.code))), 0)
+    local msg = nonempty(r.stderr) or nonempty(r.stdout) or ("exit code " .. tostring(r.code))
+    error("agentproxy " .. args[1] .. ": " .. msg, 0)
   end
   return r.stdout
 end
@@ -92,7 +102,7 @@ rex.action({
   description = "Pick an agentproxy session and open it in Rex.",
   args = { id = "string" },
   run = function(ctx, args)
-    local id = args and args.id or pick_session("Open agentproxy session")
+    local id = nonempty(args and args.id) or pick_session("Open agentproxy session")
     return { result = run({ "open", id, "--in", "rex" }) }
   end,
 })
@@ -103,7 +113,7 @@ rex.action({
   description = "Start Claude Code, Codex or a shell in agentproxy and open it in Rex.",
   args = { agent = "string", cwd = "string" },
   run = function(ctx, args)
-    local agent = args and args.agent or pick("New agentproxy session", {
+    local agent = nonempty(args and args.agent) or pick("New agentproxy session", {
       { id = "claude", title = "Claude Code" },
       { id = "codex", title = "Codex" },
       { id = "shell", title = "Shell" },
@@ -113,7 +123,7 @@ rex.action({
       error("agentproxy: unknown agent " .. agent .. " (use claude, codex or shell)", 0)
     end
     local spawn = { "spawn", "--mirror", "rex", "--origin", "rex",
-      "--cwd", (args and args.cwd) or os.getenv("HOME") or "/", "--" }
+      "--cwd", nonempty(args and args.cwd) or nonempty(os.getenv("HOME")) or "/", "--" }
     for _, a in ipairs(cmd) do
       spawn[#spawn + 1] = a
     end
@@ -128,7 +138,7 @@ rex.action({
   description = "Pick an agentproxy session and kill it.",
   args = { id = "string" },
   run = function(ctx, args)
-    local id = args and args.id or pick_session("Kill agentproxy session")
+    local id = nonempty(args and args.id) or pick_session("Kill agentproxy session")
     run({ "kill", id })
     return { killed = id }
   end,

@@ -100,6 +100,31 @@ func (m *Manager) Exec(c Cmd) (any, error) {
 	return nil, fmt.Errorf("unknown command type %q", c.Type)
 }
 
+// inputBytes validates an input command and returns the bytes it writes,
+// in order: data_b64, text, keys, then Enter if submit.
+func inputBytes(c Cmd) ([]byte, error) {
+	var b []byte
+	if c.DataB64 != "" {
+		d, err := base64.StdEncoding.DecodeString(c.DataB64)
+		if err != nil {
+			return nil, fmt.Errorf("data_b64: %w", err)
+		}
+		b = append(b, d...)
+	}
+	b = append(b, c.Text...)
+	for _, k := range c.Keys {
+		kb, err := keyBytes(k)
+		if err != nil {
+			return nil, err
+		}
+		b = append(b, kb...)
+	}
+	if c.Submit {
+		b = append(b, '\r')
+	}
+	return b, nil
+}
+
 func parseSignal(n string) (syscall.Signal, error) {
 	switch strings.TrimPrefix(strings.ToUpper(n), "SIG") {
 	case "INT":
@@ -279,7 +304,12 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 	}
 	// The initial status comes after the replay and before any live byte.
 	_ = conn.WriteText(statusJSON(st, s.Agent))
-	s.attached(sb)
+	if !sb.passive {
+		// Elect in the background: an input write that holds sizeMu can
+		// block while the child does not read, and the output pump below
+		// must start anyway. A passive viewer never changes the owner.
+		go s.attached(sb)
+	}
 
 	readerDone := make(chan struct{})
 	go func() {
@@ -305,7 +335,11 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 					s.ResizeFrom(sb, c.Cols, c.Rows)
 				case "input":
 					c.ID = s.ID
-					_ = s.InputFrom(sb, true, func() error { _, err := a.m.Exec(c); return err })
+					b, err := inputBytes(c)
+					if err != nil || len(b) == 0 {
+						continue // invalid or empty: no write, no ownership change
+					}
+					_ = s.InputFrom(sb, !isTerminalReply(b), func() error { _, err := a.m.Exec(c); return err })
 				}
 			}
 		}
@@ -367,6 +401,8 @@ func (a *API) open(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Targets []string `json:"targets"`
 		Focus   *bool    `json:"focus"`
+		// the caller's HERDR_SOCKET_PATH, used for the herdr target only
+		HerdrSocket string `json:"herdr_socket,omitempty"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
@@ -386,7 +422,7 @@ func (a *API) open(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	focus := req.Focus == nil || *req.Focus
-	writeJSON(w, 200, a.m.Open(s, req.Targets, focus))
+	writeJSON(w, 200, a.m.OpenWith(s, req.Targets, focus, req.HerdrSocket))
 }
 
 // events: Server-Sent Events stream of lifecycle + status changes.

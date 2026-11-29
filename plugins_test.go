@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -235,15 +236,15 @@ func TestScannerErrorMapsToBlocked(t *testing.T) {
 // ---------- authority ----------
 
 func TestOSCAuthorityIsSticky(t *testing.T) {
-	m := newFakeManager(t) // IdleAfter 200ms: the heuristic would say working
+	m := newFakeManager(t) // IdleAfter 200ms
 	s, _ := spawnFake(t, m, SpawnOpts{Name: "auth"})
-	s.onOutput([]byte(osc("state=idle:app=a")))
-	end := time.Now().Add(1200 * time.Millisecond)
-	for time.Now().Before(end) {
-		s.onOutput([]byte("busy output\r\n"))
-		time.Sleep(20 * time.Millisecond)
-	}
-	if st, src, _ := statusOf(s); st != "idle" || src != "osc" {
+	s.onOutput([]byte(osc("state=blocked:app=a")))
+	s.onOutput([]byte("busy output\r\n"))
+	// fresh output: the heuristic would say working
+	m.tickStatus(time.Now())
+	// past the old 30 s OSC cutoff, without waiting: the heuristic would say idle
+	m.tickStatus(time.Now().Add(31 * time.Second))
+	if st, src, _ := statusOf(s); st != "blocked" || src != "osc" {
 		t.Fatalf("heuristic overrode OSC: %s/%s", st, src)
 	}
 }
@@ -320,9 +321,12 @@ func TestAttachSnapshotOrder(t *testing.T) {
 func TestAttachSnapshotRace(t *testing.T) {
 	m := newFakeManager(t)
 	s, _ := spawnFake(t, m, SpawnOpts{Name: "race"})
+	s.onOutput([]byte(osc("state=idle:app=a"))) // the first replay is never empty
 	srv := newFakeServer(t, m)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(stop)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -348,8 +352,6 @@ func TestAttachSnapshotRace(t *testing.T) {
 		}
 		c.Close(1000, "")
 	}
-	close(stop)
-	wg.Wait()
 }
 
 func TestAttachSnapshotOSCOlderThanReplayTail(t *testing.T) {
@@ -450,7 +452,9 @@ func TestReporterSafeBoundaryLongOSCAndDCS(t *testing.T) {
 				t.Fatalf("synthetic OSC written inside a sequence: %q", buf.String())
 			}
 			r.write([]byte(tc.tail))
-			want := tc.head + tc.tail + osc("state=idle:app=a")
+			// at the first ground transition: right after the terminator
+			cut := strings.Index(tc.tail, "after")
+			want := tc.head + tc.tail[:cut] + osc("state=idle:app=a") + tc.tail[cut:]
 			if buf.String() != want {
 				t.Fatalf("got  %q\nwant %q", buf.String(), want)
 			}
@@ -469,7 +473,7 @@ func TestReporterHeuristicUpdateDuringSplitSequence(t *testing.T) {
 		t.Fatalf("written inside CSI: %q", buf.String())
 	}
 	r.write([]byte(";1mY"))
-	if buf.String() != "x\x1b[38;5;1mY"+osc("state=idle:app=a") {
+	if buf.String() != "x\x1b[38;5;1m"+osc("state=idle:app=a")+"Y" {
 		t.Fatalf("got %q", buf.String())
 	}
 }
@@ -532,11 +536,17 @@ func TestReporterHerdrSeqResumeAndRelease(t *testing.T) {
 	r.onStatus("claude", "unknown", "heuristic", "")
 	r.onStatus("claude", "idle", "heuristic", "")
 	r.onStatus("claude", "blocked", "osc", "")
+	waitFor(t, "blocked reported", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) > 0 && indexOf(calls[len(calls)-1], "blocked") >= 0
+	})
 	r.finish() // exit
 	r.finish() // a detach racing the exit: still one release
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 4 {
+	// statuses not sent yet are coalesced, and dropped at finish
+	if len(calls) < 2 || len(calls) > 4 {
 		t.Fatalf("calls %v", calls)
 	}
 	var last int64
@@ -554,7 +564,7 @@ func TestReporterHerdrSeqResumeAndRelease(t *testing.T) {
 			t.Fatalf("seq not increasing: %v", calls)
 		}
 		last = seq
-		if i < 3 {
+		if i < len(calls)-1 {
 			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- agentproxy attach --sock /tmp/ap.sock s0123456789") &&
 				!strings.HasSuffix(strings.Join(c, " "), "-- /bin/ap attach --sock /tmp/ap.sock s0123456789") {
 				t.Fatalf("report without resume command: %v", c)
@@ -562,6 +572,55 @@ func TestReporterHerdrSeqResumeAndRelease(t *testing.T) {
 		} else if c[1] != "release-agent" {
 			t.Fatalf("last call is not release: %v", c)
 		}
+	}
+}
+
+// S24, S25: while a report is in flight, newer statuses coalesce to the
+// latest one; finish drops a status not sent yet and releases after the
+// report in flight.
+func TestReporterHerdrCoalesceAndReleaseAfterInFlight(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	gate := make(chan struct{})
+	old := runTimeout
+	runTimeout = func(_ time.Duration, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		first := len(calls) == 0
+		call := args[1]
+		for j := range args {
+			if args[j] == "--state" {
+				call += ":" + args[j+1]
+			}
+		}
+		calls = append(calls, call)
+		mu.Unlock()
+		if first {
+			<-gate
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { runTimeout = old })
+	got := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(calls, ",")
+	}
+	r, _ := newTestReporter(t, map[string]string{"HERDR_PANE_ID": "w1:p1"})
+	r.onHello(&SessionInfo{ID: "s0123456789", Agent: "claude"})
+	r.onStatus("claude", "working", "heuristic", "")
+	waitFor(t, "report in flight", func() bool { return got() == "report-agent:working" })
+	for i := 0; i < 600; i++ { // more than any queue would hold
+		r.onStatus("claude", []string{"idle", "blocked"}[i%2], "heuristic", "")
+	}
+	r.onStatus("claude", "idle", "heuristic", "")
+	close(gate)
+	waitFor(t, "coalesced report", func() bool { return got() == "report-agent:working,report-agent:idle" })
+	gate = make(chan struct{}) // not used again: only the first call blocks
+	r.onStatus("claude", "blocked", "heuristic", "")
+	r.finish()
+	if g := got(); g != "report-agent:working,report-agent:idle,release-agent" &&
+		g != "report-agent:working,report-agent:idle,report-agent:blocked,release-agent" {
+		t.Fatalf("calls %s", g)
 	}
 }
 
@@ -1016,6 +1075,9 @@ func (f *fakeHosts) run(name string, args ...string) ([]byte, error) {
 				Block string `json:"block_id"`
 			}
 			_ = json.Unmarshal([]byte(args[len(args)-1]), &req)
+			if e, ok := strings.CutPrefix(f.rexProc[req.Block], "ERR:"); ok {
+				return nil, fmt.Errorf("%s", e)
+			}
 			return []byte(f.rexProc[req.Block]), nil
 		}
 		return []byte(`{}`), nil
@@ -1314,5 +1376,222 @@ func TestClosingViewerLeavesChildRunning(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if s.Info().Exited {
 		t.Fatal("closing the viewer ended the session")
+	}
+}
+
+// ---------- review round 5 ----------
+
+// S19: herdr-open via the daemon carries the caller's herdr socket, and the
+// daemon still uses its own --herdr-bin.
+func TestOpenHerdrPassesCallerSocket(t *testing.T) {
+	m := newFakeManager(t)
+	m.cfg.HerdrBin = "/opt/herdr"
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev"})
+	serveUnix(t, (&API{m: m}).Handler(false))
+	f := newFakeHosts(t)
+	type call struct {
+		name string
+		env  []string
+		args []string
+	}
+	var mu sync.Mutex
+	var calls []call
+	old := runEnv
+	runEnv = func(env []string, out bool, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		calls = append(calls, call{name, env, args})
+		mu.Unlock()
+		return f.run("herdr", args...)
+	}
+	t.Cleanup(func() { runEnv = old })
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/caller-herdr.sock")
+	if err := openHerdr(s.Name); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("herdr calls %v (runCmd/runOut calls %v)", calls, f.calls)
+	}
+	for _, c := range calls {
+		if c.name != "/opt/herdr" || indexOf(c.env, "HERDR_SOCKET_PATH=/tmp/caller-herdr.sock") < 0 {
+			t.Fatalf("herdr call %s %v env %v", c.name, c.args, c.env)
+		}
+	}
+}
+
+// S20: a client blocked writing to a child that does not read stdin must not
+// stop a new viewer from getting live output.
+func TestBlockedInputDoesNotStallNewAttach(t *testing.T) {
+	m := newFakeManager(t)
+	s, fp := spawnFake(t, m, SpawnOpts{Name: "stall"})
+	gate := make(chan struct{})
+	fp.mu.Lock()
+	fp.gate = gate
+	fp.mu.Unlock()
+	defer close(gate)
+	srv := newFakeServer(t, m)
+	a := dialAttach(t, srv, "stall", "&cols=100&rows=30")
+	readMsgs(t, a, 2) // hello, status
+	if err := a.WriteBinary([]byte("stuck")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "blocked write", func() bool {
+		for _, e := range fp.log() {
+			if strings.HasPrefix(e, "write:stuck") {
+				return true
+			}
+		}
+		return false
+	})
+	p := dialAttach(t, srv, "stall", "&passive=1")
+	readMsgs(t, p, 2)
+	b := dialAttach(t, srv, "stall", "&cols=80&rows=24")
+	readMsgs(t, b, 2)
+	waitFor(t, "three clients", func() bool { return s.Info().Clients == 3 })
+	s.onOutput([]byte("LIVE"))
+	if got := readMsgs(t, p, 1); string(got[0].data) != "LIVE" {
+		t.Fatalf("passive viewer got %q", got[0].data)
+	}
+	if got := readMsgs(t, b, 1); string(got[0].data) != "LIVE" {
+		t.Fatalf("active viewer got %q", got[0].data)
+	}
+}
+
+// S21: a JSON input that holds only a terminal reply, or that is invalid or
+// empty, does not take ownership.
+func TestJSONInputReplyOrInvalidNoOwnership(t *testing.T) {
+	m := newFakeManager(t)
+	_, fp := spawnFake(t, m, SpawnOpts{Name: "json"})
+	srv := newFakeServer(t, m)
+	a := dialAttach(t, srv, "json", "&cols=100&rows=30")
+	readMsgs(t, a, 2)
+	waitFor(t, "A size", func() bool { return fp.curSize() == "100x30" })
+	b := dialAttach(t, srv, "json", "&cols=80&rows=24")
+	readMsgs(t, b, 2)
+	waitFor(t, "B owns", func() bool { return fp.curSize() == "80x24" })
+	cpr := base64.StdEncoding.EncodeToString([]byte("\x1b[5;1R"))
+	for _, msg := range []string{
+		`{"type":"input","data_b64":"!!!"}`,
+		`{"type":"input"}`,
+		`{"type":"input","keys":["no-such-key"]}`,
+		`{"type":"input","data_b64":"` + cpr + `"}`,
+	} {
+		if err := a.WriteText([]byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "CPR written", func() bool {
+		for _, e := range fp.log() {
+			if strings.HasPrefix(e, "write:\x1b[5;1R") {
+				return true
+			}
+		}
+		return false
+	})
+	if got := fp.curSize(); got != "80x24" {
+		t.Fatalf("a JSON reply or invalid input took ownership: size %s, log %q", got, fp.log())
+	}
+}
+
+// S22: a relative spawn cwd is stored absolute, so every host gets it.
+func TestSpawnRelativeCwdIsAbsolute(t *testing.T) {
+	m := newFakeManager(t)
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "rel", Cwd: "some/dir"})
+	want, _ := filepath.Abs("some/dir")
+	if got := s.Info().Cwd; got != want {
+		t.Fatalf("cwd %q, want %q", got, want)
+	}
+}
+
+// S23: a size set by HTTP POST /resize stays until the owner resizes or the
+// owner changes; a non-owner's resize or detach does not reapply the
+// owner's old size.
+func TestHTTPResizeKeptOnNonOwnerResizeAndDetach(t *testing.T) {
+	m := newFakeManager(t)
+	s, fp := spawnFake(t, m, SpawnOpts{Name: "size"})
+	a := attachSized(t, s, false, 100, 30)
+	b := attachSized(t, s, false, 80, 24)
+	if err := s.Resize(70, 20, false); err != nil {
+		t.Fatal(err)
+	}
+	s.ResizeFrom(a, 120, 40)
+	if got := fp.curSize(); got != "70x20" {
+		t.Fatalf("non-owner resize reapplied the owner's size: %s", got)
+	}
+	s.Detach(a)
+	if got := fp.curSize(); got != "70x20" {
+		t.Fatalf("non-owner detach reapplied the owner's size: %s", got)
+	}
+	s.ResizeFrom(b, 90, 25)
+	if got := fp.curSize(); got != "90x25" {
+		t.Fatalf("owner resize not applied: %s", got)
+	}
+}
+
+// S26: a held synthetic OSC is dropped only by a valid child record.
+func TestReporterHeldOSCKeptOnInvalidChildRecord(t *testing.T) {
+	for _, bad := range []string{"state=bogus:app=a", "state=idle:app=a:msg=hi"} {
+		r, buf := newTestReporter(t, map[string]string{"HC_TERMINAL_ID": "t1"})
+		r.onHello(&SessionInfo{ID: "s0123456789", Agent: "a"})
+		r.write([]byte("x\x1b]7501;" + bad[:4]))
+		r.onStatus("a", "blocked", "heuristic", "")
+		r.write([]byte(bad[4:] + "\x1b\\"))
+		if !strings.HasSuffix(buf.String(), osc("state=blocked:app=a")) {
+			t.Fatalf("%q: held status dropped by an invalid record: %q", bad, buf.String())
+		}
+	}
+}
+
+// S27: the held status goes out at the first ground transition, even when
+// the same frame then starts another unfinished sequence.
+func TestReporterHeldOSCAtFirstGroundTransition(t *testing.T) {
+	r, buf := newTestReporter(t, map[string]string{"HC_TERMINAL_ID": "t1"})
+	r.onHello(&SessionInfo{ID: "s0123456789", Agent: "a"})
+	r.write([]byte("x\x1b[38;5"))
+	r.onStatus("a", "idle", "heuristic", "")
+	r.write([]byte(";1mA\x1b]52;c;QQ"))
+	if want := "x\x1b[38;5;1m" + osc("state=idle:app=a") + "A\x1b]52;c;QQ"; buf.String() != want {
+		t.Fatalf("got  %q\nwant %q", buf.String(), want)
+	}
+}
+
+// S28: CAN or SUB cancels an OSC record in the daemon scanner.
+func TestScannerCANSUBAbort(t *testing.T) {
+	for _, c := range []string{"\x18", "\x1a"} {
+		m := newFakeManager(t)
+		s, _ := spawnFake(t, m, SpawnOpts{Name: "can"})
+		s.onOutput([]byte("\x1b]7501;state=blocked:app=a" + c + "\x07"))
+		if _, src, last := statusOf(s); src != "heuristic" || last != "" {
+			t.Fatalf("%q: canceled record taken: %s %q", c, src, last)
+		}
+	}
+}
+
+// G7: base64 with CR or LF is rejected, as hosts do.
+func TestIsBase64RejectsNewlines(t *testing.T) {
+	for v, ok := range map[string]bool{"aGk=": true, "aGk": true, "aGk=\n": false, "aG\rk=": false, "hi": false} {
+		if isBase64(v) != ok {
+			t.Errorf("isBase64(%q) = %v", v, !ok)
+		}
+	}
+}
+
+// S29: a block Rex reports as not found is skipped; another probe error is
+// returned; "starting" needs a good reply.
+func TestOpenRexProbeErrors(t *testing.T) {
+	m, s, f := newRexFake(t)
+	f.rexWindows = rexWindowsJSON(map[string]string{"block:1": "agentproxy:" + s.ID})
+	f.rexProc["block:1"] = "ERR:exit status 3: block not found: block:1 (status=404 code=not_found)"
+	if r := openOne(t, m, s, "rex", true); r.Action != "created" || f.findAPI("session.new_window") == nil {
+		t.Fatalf("missing block: %v", r)
+	}
+	f.rexProc["block:1"] = "ERR:exit status 1: connection refused"
+	if r := openOne(t, m, s, "rex", true); r.Error == "" {
+		t.Fatalf("probe error not returned: %v", r)
+	}
+	f.rexProc["block:1"] = "not json"
+	if r := openOne(t, m, s, "rex", true); r.Error == "" {
+		t.Fatalf("bad probe reply not returned: %v", r)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"strconv"
 	"sync"
@@ -33,16 +34,18 @@ type statusReporter struct {
 	held        []byte // synthetic OSC waiting for the ground state
 	initialSeen bool
 
-	// herdr: one worker sends report/release in order.
+	// herdr: one worker sends the reports and then the release, in order.
+	// Only the latest pending state is kept (coalesced).
 	seq       atomic.Int64
 	lastState string
-	jobs      chan []string
+	wake      chan struct{} // capacity 1: tells the worker there is work
 	workerEnd chan struct{}
 	once      sync.Once
-	// mu guards agent, closed and the jobs channel: finish can run on the
-	// stdin goroutine (detach) while the read loop handles a status.
-	mu     sync.Mutex
-	closed bool
+	// mu guards agent, pending and closed: finish can run on the stdin
+	// goroutine (detach) while the read loop handles a status.
+	mu      sync.Mutex
+	pending string // newest state not sent yet ("" = none)
+	closed  bool   // finish was called: the worker releases and stops
 }
 
 func newStatusReporter(sessionID, self, sock string, forceOSC bool, out *bufio.Writer) *statusReporter {
@@ -52,7 +55,7 @@ func newStatusReporter(sessionID, self, sock string, forceOSC bool, out *bufio.W
 		r.herdrPane = os.Getenv("HERDR_PANE_ID")
 		r.herdrBin = herdrBin()
 		r.seq.Store(time.Now().UnixMilli() * 1000)
-		r.jobs = make(chan []string, 256)
+		r.wake = make(chan struct{}, 1)
 		r.workerEnd = make(chan struct{})
 		go r.worker()
 	}
@@ -75,15 +78,22 @@ func (r *statusReporter) onHello(info *SessionInfo) {
 
 // write passes PTY bytes to stdout and writes a held synthetic OSC as soon
 // as the stream is back in the ground state.
+// It checks each byte, so the held OSC goes out at the first ground
+// transition, even when the same frame then starts another sequence.
 func (r *statusReporter) write(data []byte) {
-	r.out.Write(data)
-	if r.vt.feed(data) {
-		r.held = nil // the child's own record is newer
+	start := 0
+	for i, c := range data {
+		if r.vt.step(c) {
+			r.held = nil // the child's own valid record is newer
+		}
+		if r.held != nil && r.vt.ground() {
+			r.out.Write(data[start : i+1])
+			r.out.Write(r.held)
+			r.held = nil
+			start = i + 1
+		}
 	}
-	if r.held != nil && r.vt.ground() {
-		r.out.Write(r.held)
-		r.held = nil
-	}
+	r.out.Write(data[start:])
 	r.out.Flush()
 }
 
@@ -117,8 +127,7 @@ func (r *statusReporter) onStatus(agent, status, source, osc string) {
 	}
 	if r.herdrPane != "" && r.agent != "" && status != r.lastState {
 		r.lastState = status
-		r.enqueue(append([]string{"pane", "report-agent", r.herdrPane, "--source", "agentproxy",
-			"--agent", r.agent, "--state", status, "--seq", r.nextSeq(), "--"}, r.resume()...))
+		r.post(status)
 	}
 }
 
@@ -139,30 +148,62 @@ func (r *statusReporter) resume() []string {
 
 func (r *statusReporter) nextSeq() string { return strconv.FormatInt(r.seq.Add(1), 10) }
 
-func (r *statusReporter) enqueue(args []string) {
+// post makes status the latest pending herdr report. A newer status
+// replaces one the worker has not sent yet, so a full queue never loses the
+// latest state.
+func (r *statusReporter) post(status string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return
 	}
+	r.pending = status
+	r.mu.Unlock()
+	r.signal()
+}
+
+func (r *statusReporter) signal() {
 	select {
-	case r.jobs <- args:
-	default:
-		debugf("herdr report queue full; dropped %v", args)
+	case r.wake <- struct{}{}:
+	default: // the worker is already woken
 	}
 }
 
+// worker sends the latest pending report, one at a time. After finish it
+// sends the release (after any report in flight) and stops.
 func (r *statusReporter) worker() {
 	defer close(r.workerEnd)
-	for args := range r.jobs {
-		if out, err := runTimeout(5*time.Second, r.herdrBin, args...); err != nil {
-			debugf("herdr %s: %v: %s", args[1], err, out)
+	for {
+		r.mu.Lock()
+		st, closed, agent := r.pending, r.closed, r.agent
+		r.pending = ""
+		r.mu.Unlock()
+		switch {
+		case closed:
+			if agent != "" {
+				r.herdr("release-agent", "pane", "release-agent", r.herdrPane,
+					"--source", "agentproxy", "--agent", agent, "--seq", r.nextSeq())
+			}
+			return
+		case st != "" && agent != "":
+			r.herdr("report-agent", append([]string{"pane", "report-agent", r.herdrPane, "--source", "agentproxy",
+				"--agent", agent, "--state", st, "--seq", r.nextSeq(), "--"}, r.resume()...)...)
+		default:
+			<-r.wake
 		}
 	}
 }
 
+func (r *statusReporter) herdr(what string, args ...string) {
+	if out, err := runTimeout(5*time.Second, r.herdrBin, args...); err != nil {
+		debugf("herdr %s: %v: %s", what, err, out)
+	}
+}
+
 // finish runs once, before the client exits (exit, detach, lost
-// connection): it waits for queued reports, then releases the pane.
+// connection). It drops a status not sent yet (the release makes it
+// obsolete), lets the worker send the release after any report in flight,
+// and waits at most for one report and the release.
 func (r *statusReporter) finish() {
 	r.once.Do(func() {
 		if r.herdrPane == "" {
@@ -170,18 +211,13 @@ func (r *statusReporter) finish() {
 		}
 		r.mu.Lock()
 		r.closed = true
-		close(r.jobs)
-		agent := r.agent
+		r.pending = ""
 		r.mu.Unlock()
+		r.signal()
 		select {
 		case <-r.workerEnd:
-		case <-time.After(6 * time.Second):
+		case <-time.After(11 * time.Second):
 		}
-		if agent == "" {
-			return
-		}
-		_, _ = runTimeout(5*time.Second, r.herdrBin, "pane", "release-agent", r.herdrPane,
-			"--source", "agentproxy", "--agent", agent, "--seq", r.nextSeq())
 	})
 }
 
@@ -191,9 +227,10 @@ func (r *statusReporter) finish() {
 // client writes. It knows when the stream is in the ground state (outside
 // any sequence and any UTF-8 character), where a synthetic OSC is safe.
 type vtScanner struct {
-	state   int
-	oscHead []byte // first bytes of the current OSC payload
-	utf8    int    // UTF-8 continuation bytes still expected
+	state  int
+	osc    []byte // the current OSC payload, at most oscTailMax bytes
+	oscBig bool   // the payload was longer: it is not checked
+	utf8   int    // UTF-8 continuation bytes still expected
 }
 
 const (
@@ -209,17 +246,8 @@ const (
 
 func (v *vtScanner) ground() bool { return v.state == vtGround && v.utf8 == 0 }
 
-// feed runs the bytes through the machine. It reports whether an OSC 7501
-// record completed in them.
-func (v *vtScanner) feed(p []byte) (osc7501 bool) {
-	for _, c := range p {
-		if v.step(c) {
-			osc7501 = true
-		}
-	}
-	return
-}
-
+// step runs one byte through the machine. It reports whether a valid OSC
+// 7501 record (the daemon's rules) completed with this byte.
 func (v *vtScanner) step(c byte) bool {
 	switch v.state {
 	case vtGround:
@@ -267,8 +295,10 @@ func (v *vtScanner) step(c byte) bool {
 		case c == 0x18 || c == 0x1a:
 			v.state = vtGround
 		default:
-			if len(v.oscHead) < 5 {
-				v.oscHead = append(v.oscHead, c)
+			if len(v.osc) < oscTailMax {
+				v.osc = append(v.osc, c)
+			} else {
+				v.oscBig = true
 			}
 		}
 	case vtOSCEsc:
@@ -301,7 +331,8 @@ func (v *vtScanner) esc(c byte) {
 		v.state = vtCSI
 	case c == ']':
 		v.state = vtOSC
-		v.oscHead = v.oscHead[:0]
+		v.osc = v.osc[:0]
+		v.oscBig = false
 	case c == 'P' || c == 'X' || c == '^' || c == '_':
 		v.state = vtStr
 	case c == 0x1b:
@@ -313,4 +344,13 @@ func (v *vtScanner) esc(c byte) {
 	}
 }
 
-func (v *vtScanner) oscIs7501() bool { return string(v.oscHead) == "7501;" }
+// oscIs7501 reports whether the OSC that just ended is a valid OSC 7501
+// record: one the daemon and the hosts accept. An invalid one does not
+// replace a held status.
+func (v *vtScanner) oscIs7501() bool {
+	if v.oscBig || !bytes.HasPrefix(v.osc, []byte("7501;")) {
+		return false
+	}
+	_, ok := parseOSC7501(string(v.osc[5:]))
+	return ok
+}

@@ -291,7 +291,7 @@ func ensureDaemon(serveArgs []string) error {
 	if c.alive() {
 		return nil
 	}
-	if err := checkSockPath(sockPath()); err != nil {
+	if err := checkSockPath(absSockPath()); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(homeDir(), 0o700); err != nil {
@@ -776,8 +776,14 @@ var errOldDaemon = errors.New("daemon has no open endpoint")
 // apply.
 func openInDaemon(key string, targets []string, focus bool) ([]OpenResult, error) {
 	var res []OpenResult
-	code, err := newClient().doStatus("POST", "/v1/sessions/"+url.PathEscape(key)+"/open",
-		map[string]any{"targets": targets, "focus": focus}, &res)
+	req := map[string]any{"targets": targets, "focus": focus}
+	for _, t := range targets {
+		// a herdr tab must land in the caller's herdr session, not the daemon's
+		if hs := os.Getenv("HERDR_SOCKET_PATH"); t == "herdr" && hs != "" {
+			req["herdr_socket"] = hs
+		}
+	}
+	code, err := newClient().doStatus("POST", "/v1/sessions/"+url.PathEscape(key)+"/open", req, &res)
 	if code == http.StatusNotFound && errors.Is(err, errRouteNotFound) {
 		return nil, errOldDaemon
 	}
@@ -800,7 +806,7 @@ func openHerdr(key string) error {
 		if err := newClient().do("GET", "/v1/sessions/"+url.PathEscape(key), nil, &info); err != nil {
 			return err
 		}
-		_, err = herdrOpen("", selfPath(), absSockPath(), &info, true)
+		_, err = herdrOpen("", selfPath(), absSockPath(), "", &info, true)
 		return err
 	}
 	if err != nil {

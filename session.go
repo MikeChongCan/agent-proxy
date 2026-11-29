@@ -268,6 +268,10 @@ func (s *Session) scanOSCLocked(data []byte) {
 				pEnd, next = k, k+1
 				break
 			}
+			if b[k] == 0x18 || b[k] == 0x1a { // CAN or SUB cancels the sequence
+				next = k + 1
+				break
+			}
 			if b[k] == 0x1b {
 				if k+1 == len(b) {
 					break // ESC of a split ST: incomplete
@@ -300,18 +304,7 @@ func (s *Session) scanOSCLocked(data []byte) {
 // record whose msg is not base64: hc and Rex reject such a record, and
 // agentproxy must not show a state the hosts never see.
 func (s *Session) onOSC7501Locked(payload string) {
-	st, valid := "", false
-	for _, kv := range strings.Split(payload, ":") {
-		k, v, _ := strings.Cut(kv, "=")
-		switch k {
-		case "state":
-			st, valid = normalizeState(v)
-		case "msg":
-			if !isBase64(v) {
-				return
-			}
-		}
-	}
+	st, valid := parseOSC7501(payload)
 	if !valid {
 		return
 	}
@@ -320,7 +313,31 @@ func (s *Session) onOSC7501Locked(payload string) {
 	s.setStatusLocked(st, "osc")
 }
 
+// parseOSC7501 checks one OSC 7501 payload (without "7501;") with the rules
+// hosts use: a known state, and a msg (if any) in base64. It returns the
+// normalized state.
+func parseOSC7501(payload string) (string, bool) {
+	st, valid := "", false
+	for _, kv := range strings.Split(payload, ":") {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "state":
+			st, valid = normalizeState(v)
+		case "msg":
+			if !isBase64(v) {
+				return "", false
+			}
+		}
+	}
+	return st, valid
+}
+
+// isBase64 reports whether v is standard base64 (padded or not). The Go
+// decoder skips CR and LF, so they are rejected first.
 func isBase64(v string) bool {
+	if strings.ContainsAny(v, "\r\n") {
+		return false
+	}
 	if _, err := base64.StdEncoding.Strict().DecodeString(v); err == nil {
 		return true
 	}
@@ -410,12 +427,14 @@ func (s *Session) Detach(sb *sub) {
 func (s *Session) reelect() {
 	s.sizeMu.Lock()
 	defer s.sizeMu.Unlock()
-	s.electSized(false)
+	s.electSized(false, nil)
 }
 
-// electSized picks the owner and applies its size. The caller holds sizeMu.
+// electSized picks the owner. It applies the owner's size only when the
+// owner changed or when from (the subscriber that resized) is the owner, so
+// a size set by HTTP POST /resize stays until then. The caller holds sizeMu.
 // nudge forces a redraw (SIGWINCH) when the size does not change.
-func (s *Session) electSized(nudge bool) {
+func (s *Session) electSized(nudge bool, from *sub) {
 	s.mu.Lock()
 	if s.exited {
 		s.mu.Unlock()
@@ -437,12 +456,16 @@ func (s *Session) electSized(nudge bool) {
 	if owner == nil {
 		owner = attached
 	}
+	prev := s.owner
 	s.owner = owner
 	if owner == nil {
 		s.mu.Unlock()
 		return
 	}
-	cols, rows := owner.cols, owner.rows
+	cols, rows := s.cols, s.rows
+	if owner != prev || owner == from {
+		cols, rows = owner.cols, owner.rows
+	}
 	same := s.cols == cols && s.rows == rows
 	s.cols, s.rows = cols, rows
 	s.mu.Unlock()
@@ -471,7 +494,7 @@ func (s *Session) resizeProc(cols, rows uint16) error {
 func (s *Session) attached(sb *sub) {
 	s.sizeMu.Lock()
 	defer s.sizeMu.Unlock()
-	s.electSized(!sb.passive)
+	s.electSized(!sb.passive, nil)
 }
 
 // ResizeFrom stores a subscriber's terminal size. Only the owner's size is
@@ -485,7 +508,7 @@ func (s *Session) ResizeFrom(sb *sub, cols, rows uint16) {
 	s.mu.Lock()
 	sb.cols, sb.rows = cols, rows
 	s.mu.Unlock()
-	s.electSized(false)
+	s.electSized(false, sb)
 }
 
 // InputFrom writes a subscriber's input. Human input makes the subscriber
@@ -498,7 +521,7 @@ func (s *Session) InputFrom(sb *sub, human bool, write func() error) error {
 		s.seq++
 		sb.typedSeq = s.seq
 		s.mu.Unlock()
-		s.electSized(false)
+		s.electSized(false, nil)
 	}
 	return write()
 }
@@ -773,6 +796,11 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 	if cwd == "" {
 		cwd, _ = os.UserHomeDir()
 	}
+	// The child resolves a relative cwd against the daemon's; store that
+	// absolute path, so every host view starts in the same directory.
+	if a, err := filepath.Abs(cwd); err == nil && cwd != "" {
+		cwd = a
+	}
 	agent := filepath.Base(o.Cmd[0])
 
 	m.mu.Lock()
@@ -916,24 +944,28 @@ func (m *Manager) Wait(key, until string, timeout time.Duration) (*SessionInfo, 
 func (m *Manager) statusLoop() {
 	t := time.NewTicker(300 * time.Millisecond)
 	for range t.C {
-		m.mu.Lock()
-		ss := make([]*Session, 0, len(m.sessions))
-		for _, s := range m.sessions {
-			ss = append(ss, s)
-		}
-		m.mu.Unlock()
-		now := time.Now()
-		for _, s := range ss {
-			s.mu.Lock()
-			if !s.exited && !s.oscAuth {
-				if now.Sub(s.lastOut) < m.cfg.IdleAfter {
-					s.setStatusLocked("working", "heuristic")
-				} else {
-					s.setStatusLocked("idle", "heuristic")
-				}
+		m.tickStatus(time.Now())
+	}
+}
+
+// tickStatus applies the heuristic at time now. Tests call it directly.
+func (m *Manager) tickStatus(now time.Time) {
+	m.mu.Lock()
+	ss := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		ss = append(ss, s)
+	}
+	m.mu.Unlock()
+	for _, s := range ss {
+		s.mu.Lock()
+		if !s.exited && !s.oscAuth {
+			if now.Sub(s.lastOut) < m.cfg.IdleAfter {
+				s.setStatusLocked("working", "heuristic")
+			} else {
+				s.setStatusLocked("idle", "heuristic")
 			}
-			s.mu.Unlock()
 		}
+		s.mu.Unlock()
 	}
 }
 
@@ -1117,22 +1149,4 @@ func stripANSI(b []byte) string {
 		}
 	}
 	return string(out)
-}
-
-func containsByte(b []byte, c byte) bool {
-	for _, x := range b {
-		if x == c {
-			return true
-		}
-	}
-	return false
-}
-
-func lastIndexByte(b []byte, c byte) int {
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] == c {
-			return i
-		}
-	}
-	return -1
 }
