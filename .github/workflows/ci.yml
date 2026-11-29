@@ -6,14 +6,22 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      # Windows checks out with CRLF line ends, so gofmt runs on unix only.
+      - if: runner.os != 'Windows'
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
+      - if: runner.os != 'Windows'
+        run: GOOS=windows go vet ./...
       - run: go test -race ./...
