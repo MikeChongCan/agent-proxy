@@ -97,7 +97,7 @@ name or an ID.
 ## Fleet subcommands
 
 These commands turn one machine into a fleet. Design: `docs/design/fleet-subcommands.md`.
-All files live in `~/.agentproxy/` (`AGENTPROXY_HOME`).
+All files live in `~/.agentproxy/` (`AGENTPROXY_HOME`). `AGENTPROXY_HOME` must be a private directory (only your user can read it): it holds the API token, profiles and carry files.
 
 ### Launch profiles (`profile`)
 
@@ -178,7 +178,7 @@ command and its arguments, or everything after `--`, belong to the child) and fo
 before the text.
 
 For tests and special installs, a machine can have `"bin"` (the path of the remote binary: letters,
-digits and `_ . / \ : + @ ~ -` only, no spaces, quotes or shell characters, no leading `-`; or set
+digits and `_ . / : + @ ~ -` only (and `\` for a machine with `os` windows), no spaces, quotes or shell characters, no leading `-`; or set
 `AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
 command, for example `AGENTPROXY_HOME` and `AGENTPROXY_LISTEN` for a separate remote daemon).
 `machine add NAME --bin PATH --env K=V` writes them. `attach --on` ignores `env`.
@@ -204,8 +204,8 @@ Makes each machine run this release. On a mismatch it runs the release installer
 this exact version: Unix downloads `install.sh` to a temp file and runs it (a failed download is an
 error); Windows runs `powershell -EncodedCommand`. With a machine `bin`, the installer gets that
 folder (`AGENTPROXY_INSTALL_DIR`). A new binary on disk does not change the running daemon:
-`version --json` shows `"daemon"`, and sync reports `ok vX (daemon vY: restart needed)` as drift
-(exit 1). It never kills sessions; restart the daemon yourself when they are done.
+`version --json` shows `"daemon"` (and `"daemon_error"` if the probe failed; a machine with `env` is probed with that env), and sync reports `ok vX (daemon vY: restart needed)` or `(daemon probe failed: ...)` as drift
+(exit 1). A `bin` that is not named `fleet-central` (`fleet-central.exe`) cannot be updated by sync. It never kills sessions; restart the daemon yourself when they are done.
 A local `-dev` build is refused. `--profiles` also copies `profiles.json` (mode 0600) and lists
 the `env_files` that are missing on the remote. It never copies the key files.
 
