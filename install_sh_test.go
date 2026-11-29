@@ -67,13 +67,37 @@ func TestInstallShFallsBackToPreRenameArchive(t *testing.T) {
 	serve := t.TempDir()
 	srv := httptest.NewServer(http.FileServer(http.Dir(serve)))
 	defer srv.Close()
+
 	oldName := "agent-proxy_" + osName + "_" + arch
 	newName := "fleet-central_" + osName + "_" + arch
+
+	// v0.1.0 to v0.3.0: only agentproxy_<os>_<arch> (no dash), binary agentproxy
+	undashed := "agentproxy_" + osName + "_" + arch
+	usums := fakeRelease(t, serve, undashed, "agentproxy", "undashed-binary")
+	os.WriteFile(filepath.Join(serve, "checksums.txt"), []byte(usums+"\n"), 0o644)
+	dir, out, err := runInstallSh(t, srv.URL)
+	if err != nil {
+		t.Fatalf("v0.1-v0.3 release: %v\n%s", err, out)
+	}
+	if b, err := exec.Command(filepath.Join(dir, "fleet-central"), "version").CombinedOutput(); err != nil || strings.TrimSpace(string(b)) != "undashed-binary version" {
+		t.Errorf("undashed fallback: %q %v", b, err)
+	}
+	// with both old names, the dashed one (the newer) wins
+	dsums := fakeRelease(t, serve, oldName, "agent-proxy", "old-binary")
+	os.WriteFile(filepath.Join(serve, "checksums.txt"), []byte(dsums+"\n"+usums+"\n"), 0o644)
+	dir, out, err = runInstallSh(t, srv.URL)
+	if err != nil {
+		t.Fatalf("both old names: %v\n%s", err, out)
+	}
+	if b, _ := exec.Command(filepath.Join(dir, "fleet-central"), "version").CombinedOutput(); strings.TrimSpace(string(b)) != "old-binary version" {
+		t.Errorf("both old names: %q", b)
+	}
+	os.Remove(filepath.Join(serve, undashed+".tar.gz"))
 
 	// only the old archive exists
 	sums := fakeRelease(t, serve, oldName, "agent-proxy", "old-binary")
 	os.WriteFile(filepath.Join(serve, "checksums.txt"), []byte(sums+"\n"), 0o644)
-	dir, out, err := runInstallSh(t, srv.URL)
+	dir, out, err = runInstallSh(t, srv.URL)
 	if err != nil {
 		t.Fatalf("pre-rename release: %v\n%s", err, out)
 	}

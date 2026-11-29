@@ -25,8 +25,6 @@
         default { throw "fleet-central: unsupported CPU $cpu (amd64 and arm64 only)" }
     }
 
-    $name = "fleet-central_windows_$arch"
-    $binName = 'fleet-central.exe'
     if ($env:AGENTPROXY_BASE_URL) {
         $base = $env:AGENTPROXY_BASE_URL.TrimEnd('/')
     } elseif ($version -eq 'latest') {
@@ -76,19 +74,24 @@
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-central-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
-        Write-Host "fleet-central: downloading $name ($version)"
-        $zip = Join-Path $tmp "$name.zip"
-        $sums = Join-Path $tmp 'checksums.txt'
-        $code = Get-File "$base/$name.zip" $zip
-        if ($code -eq 404) {
-            # v0.1.0 to v0.4.0 publish agent-proxy_windows_<arch> archives with agent-proxy.exe
-            $name = "agent-proxy_windows_$arch"
-            $binName = 'agent-proxy.exe'
-            Write-Host "fleet-central: no fleet-central archive in this release, trying $name"
+        # The archive is <cmd>_windows_<arch> with <cmd>.exe. Releases from before the
+        # rename publish other names: v0.4.0 agent-proxy_*, v0.1.0 to v0.3.0 agentproxy_*.
+        # Try the new name first; a 404 means "try the next one".
+        $code = 0
+        foreach ($cmd in 'fleet-central', 'agent-proxy', 'agentproxy') {
+            $name = "${cmd}_windows_$arch"
+            $binName = "$cmd.exe"
+            if ($cmd -eq 'fleet-central') {
+                Write-Host "fleet-central: downloading $name ($version)"
+            } else {
+                Write-Host "fleet-central: no fleet-central archive in this release, trying $name"
+            }
             $zip = Join-Path $tmp "$name.zip"
             $code = Get-File "$base/$name.zip" $zip
-            if ($code -ne 200) { throw "fleet-central: download failed: HTTP $code for $base/$name.zip (is the release $version published?)" }
+            if ($code -ne 404) { break }
         }
+        if ($code -ne 200) { throw "fleet-central: download failed: HTTP $code for $base/$name.zip (is the release $version published?)" }
+        $sums = Join-Path $tmp 'checksums.txt'
         Invoke-WebRequest -UseBasicParsing -Uri "$base/checksums.txt" -OutFile $sums
 
         $want = $null

@@ -59,7 +59,7 @@ func readRepo(t *testing.T, rel string) string {
 func TestInstallersCreateBothOldNames(t *testing.T) {
 	sh := readRepo(t, "install.sh")
 	for _, w := range []string{
-		`name="fleet-central_${os}_${arch}"`,
+		"for cmd in fleet-central agent-proxy agentproxy; do",
 		`install -m 0755 "$tmp/$name/$bin" "$DIR/fleet-central"`,
 		"for old in agent-proxy agentproxy; do",
 		`ln -sf fleet-central "$DIR/$old"`,
@@ -70,7 +70,8 @@ func TestInstallersCreateBothOldNames(t *testing.T) {
 	}
 	ps := readRepo(t, "install.ps1")
 	for _, w := range []string{
-		`$name = "fleet-central_windows_$arch"`,
+		`foreach ($cmd in 'fleet-central', 'agent-proxy', 'agentproxy')`,
+		`$name = "${cmd}_windows_$arch"`,
 		`'fleet-central.exe'`,
 		`foreach ($oldName in 'agent-proxy.exe', 'agentproxy.exe')`,
 		`Install-Exe $exe (Join-Path $dir $oldName)`,

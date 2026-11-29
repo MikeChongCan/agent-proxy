@@ -22,8 +22,6 @@ case "$(uname -m)" in
   *) echo "fleet-central: unsupported CPU $(uname -m)" >&2; exit 1 ;;
 esac
 
-name="fleet-central_${os}_${arch}"
-bin=fleet-central
 if [ -n "${AGENTPROXY_BASE_URL:-}" ]; then
   base="${AGENTPROXY_BASE_URL%/}"
 elif [ "$VERSION" = latest ]; then
@@ -34,22 +32,24 @@ fi
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-echo "fleet-central: downloading $name ($VERSION)"
-# curl prints the HTTP status; a 404 means the release is older than the rename
-code="$(curl -sSL -o "$tmp/$name.tar.gz" -w '%{http_code}' "$base/$name.tar.gz")" || {
-  echo "fleet-central: download failed: $base/$name.tar.gz" >&2
-  exit 1
-}
-if [ "$code" = 404 ]; then
-  # v0.1.0 to v0.4.0 publish agent-proxy_<os>_<arch> archives with the binary agent-proxy
-  name="agent-proxy_${os}_${arch}"
-  bin=agent-proxy
-  echo "fleet-central: no fleet-central archive in this release, trying $name"
+# The archive is <cmd>_<os>_<arch> with the binary <cmd>. Releases from before
+# the rename publish other names: v0.4.0 agent-proxy_*, v0.1.0 to v0.3.0
+# agentproxy_*. Try the new name first; a 404 means "try the next one".
+code=
+for cmd in fleet-central agent-proxy agentproxy; do
+  name="${cmd}_${os}_${arch}"
+  bin="$cmd"
+  if [ "$cmd" = fleet-central ]; then
+    echo "fleet-central: downloading $name ($VERSION)"
+  else
+    echo "fleet-central: no fleet-central archive in this release, trying $name"
+  fi
   code="$(curl -sSL -o "$tmp/$name.tar.gz" -w '%{http_code}' "$base/$name.tar.gz")" || {
     echo "fleet-central: download failed: $base/$name.tar.gz" >&2
     exit 1
   }
-fi
+  [ "$code" = 404 ] || break
+done
 if [ "$code" != 200 ]; then
   echo "fleet-central: download failed: HTTP $code for $base/$name.tar.gz (is the release $VERSION published?)" >&2
   exit 1
