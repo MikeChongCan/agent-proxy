@@ -166,22 +166,22 @@ func (o SpawnOpts) withProfile() (SpawnOpts, error) {
 		return o, err
 	}
 	env := map[string]string{}
-	for k, v := range p.Env {
-		env[k] = v
+	for _, k := range sortedKeys(p.Env) {
+		putEnv(env, k, p.Env[k])
 	}
 	// an explicit account decides CLAUDE_CONFIG_DIR, not the profile
 	if p.ConfigDir != "" && o.Account == "" {
-		env["CLAUDE_CONFIG_DIR"] = expandHome(p.ConfigDir)
+		putEnv(env, "CLAUDE_CONFIG_DIR", expandHome(p.ConfigDir))
 	}
 	for _, k := range sortedKeys(p.EnvFiles) {
 		v, err := readEnvFile(o.Profile, k, p.EnvFiles[k])
 		if err != nil {
 			return o, err
 		}
-		env[k] = v
+		putEnv(env, k, v)
 	}
-	for k, v := range o.Env {
-		env[k] = v
+	for _, k := range sortedKeys(o.Env) {
+		putEnv(env, k, o.Env[k])
 	}
 	o.Env = env
 	o.Cmd = append(append([]string{}, p.Cmd...), o.Cmd...)

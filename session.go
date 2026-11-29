@@ -1057,6 +1057,28 @@ func (m *Manager) tap(t TapMsg) {
 
 // ---------- helpers ----------
 
+// envKey is the name used to compare environment variable names: Windows
+// names are case-insensitive.
+func envKey(k string) string {
+	if goos == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
+// putEnv sets k in env. On Windows it first removes a name that differs only
+// in case, so the last writer wins and no name is set twice.
+func putEnv(env map[string]string, k, v string) {
+	if goos == "windows" {
+		for ek := range env {
+			if ek != k && strings.EqualFold(ek, k) {
+				delete(env, ek)
+			}
+		}
+	}
+	env[k] = v
+}
+
 func childEnv(o SpawnOpts, id string) []string {
 	drop := func(k string) bool {
 		switch k {
@@ -1072,18 +1094,31 @@ func childEnv(o SpawnOpts, id string) []string {
 		}
 		return strings.HasPrefix(k, "HERDR_PLUGIN_")
 	}
-	var env []string
-	has := map[string]bool{}
+	// Env names are case-insensitive on Windows. Removals (o.Unset) apply to the
+	// FINAL env: inherited, profile env, env_files and explicit env alike. The
+	// one exception: a numbered account decides CLAUDE_CONFIG_DIR, so that
+	// value stays even if a profile lists the name in unset.
+	key := envKey
+	accountDir := o.Account != "" && o.Account != "main"
 	unset := map[string]bool{}
 	for _, k := range o.Unset {
-		unset[k] = true
+		unset[key(k)] = true
 	}
+	removed := func(k string) bool {
+		if accountDir && key(k) == key("CLAUDE_CONFIG_DIR") {
+			return false
+		}
+		return unset[key(k)]
+	}
+	over := map[string]bool{}
+	for k := range o.Env {
+		over[key(k)] = true
+	}
+	var env []string
+	has := map[string]bool{}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if drop(k) || unset[k] {
-			continue
-		}
-		if _, over := o.Env[k]; over {
+		if drop(key(k)) || unset[key(k)] || over[key(k)] {
 			continue
 		}
 		has[k] = true
@@ -1096,8 +1131,10 @@ func childEnv(o SpawnOpts, id string) []string {
 		env = append(env, "COLORTERM=truecolor")
 	}
 	env = append(env, "AGENTPROXY_SESSION="+o.Name, "AGENTPROXY_SESSION_ID="+id)
-	for k, v := range o.Env {
-		env = append(env, k+"="+v)
+	for _, k := range sortedKeys(o.Env) {
+		if !removed(k) {
+			env = append(env, k+"="+o.Env[k])
+		}
 	}
 	return env
 }

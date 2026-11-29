@@ -382,9 +382,10 @@ func applyAccount(o *SpawnOpts, spec string) error {
 	o.Account = a.Name
 	env := map[string]string{}
 	for k, v := range o.Env {
-		env[k] = v
+		if envKey(k) != envKey("CLAUDE_CONFIG_DIR") {
+			env[k] = v
+		}
 	}
-	delete(env, "CLAUDE_CONFIG_DIR")
 	if a.Name == "main" {
 		o.Unset = append(o.Unset, "CLAUDE_CONFIG_DIR")
 	} else {
