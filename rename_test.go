@@ -60,7 +60,7 @@ func TestInstallersCreateBothOldNames(t *testing.T) {
 	sh := readRepo(t, "install.sh")
 	for _, w := range []string{
 		`name="fleet-central_${os}_${arch}"`,
-		`install -m 0755 "$tmp/$name/fleet-central" "$DIR/fleet-central"`,
+		`install -m 0755 "$tmp/$name/$bin" "$DIR/fleet-central"`,
 		"for old in agent-proxy agentproxy; do",
 		`ln -sf fleet-central "$DIR/$old"`,
 	} {
@@ -72,8 +72,8 @@ func TestInstallersCreateBothOldNames(t *testing.T) {
 	for _, w := range []string{
 		`$name = "fleet-central_windows_$arch"`,
 		`'fleet-central.exe'`,
-		`foreach ($old in 'agent-proxy.exe', 'agentproxy.exe')`,
-		`Copy-Item -Force $exe (Join-Path $dir $old)`,
+		`foreach ($oldName in 'agent-proxy.exe', 'agentproxy.exe')`,
+		`Install-Exe $exe (Join-Path $dir $oldName)`,
 	} {
 		if !strings.Contains(ps, w) {
 			t.Errorf("install.ps1 lacks %q", w)

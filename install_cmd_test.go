@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf16"
 )
@@ -107,9 +108,10 @@ func TestInstallerCmdFailedDownloadIsAnError(t *testing.T) {
 		}
 	}
 	out := filepath.Join(t.TempDir(), "ran")
-	good := true
+	var good atomic.Bool
+	good.Store(true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !good {
+		if !good.Load() {
 			http.NotFound(w, r)
 			return
 		}
@@ -137,7 +139,7 @@ func TestInstallerCmdFailedDownloadIsAnError(t *testing.T) {
 	}
 	// a 404 must fail, say why, and run nothing
 	os.Remove(out)
-	good = false
+	good.Store(false)
 	o, err := run()
 	if err == nil {
 		t.Errorf("a failed download exited 0:\n%s", o)
