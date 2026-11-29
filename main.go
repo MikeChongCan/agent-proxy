@@ -411,6 +411,11 @@ func cmdRun(args []string, attach bool) error {
 	}
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
+	} else if p := expandHome(*cwd); !filepath.IsAbs(p) {
+		// relative to the caller, not to the daemon's working directory
+		if abs, err := filepath.Abs(p); err == nil {
+			*cwd = abs
+		}
 	}
 	if err := ensureDaemon(nil); err != nil {
 		return err
