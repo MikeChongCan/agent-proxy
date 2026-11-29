@@ -31,9 +31,9 @@ import (
 
 // Seams for tests.
 var (
-	goos      = runtime.GOOS
-	nowFn     = time.Now
-	usageURL  = "https://api.anthropic.com/api/oauth/usage"
+	goos     = runtime.GOOS
+	nowFn    = time.Now
+	usageURL = "https://api.anthropic.com/api/oauth/usage"
 	// no redirects: the Bearer token must never go to another URL; a 3xx is a failed probe
 	usageHTTP = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	// userHome is the home folder that holds ~/.claude and ~/.claude-account<N>.
@@ -228,6 +228,13 @@ func remainingQuota(u usageResp, now time.Time) (remaining float64, usable bool,
 		}
 		return 0, false, "locked: " + r
 	}
+	// A window without a number is unknown: never 0% used.
+	if u.FiveHour != nil && u.FiveHour.Utilization == nil {
+		return 0, false, "unknown: five_hour utilization missing"
+	}
+	if u.SevenDay != nil && u.SevenDay.Utilization == nil {
+		return 0, false, "unknown: seven_day utilization missing"
+	}
 	if u.SevenDay != nil && u.SevenDay.used() >= 100 {
 		return 0, false, "week used up"
 	}
@@ -249,8 +256,8 @@ func remainingQuota(u usageResp, now time.Time) (remaining float64, usable bool,
 func pacedQuota(w *usageWindow, now time.Time) (float64, bool, string) {
 	reset, err := time.Parse(time.RFC3339, w.ResetsAt)
 	if err != nil {
-		rem := 100 - w.used()
-		return rem, rem > 0, "paced: no reset time"
+		// without the reset time the day is unknown: do not guess a budget
+		return 0, false, "unknown: seven_day resets_at missing or invalid"
 	}
 	day := int(now.Sub(reset.Add(-7*24*time.Hour))/(24*time.Hour)) + 1
 	if day < 1 {
