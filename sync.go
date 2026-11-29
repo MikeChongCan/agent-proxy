@@ -72,6 +72,29 @@ func installCmd(osName, v, dir string) (string, error) {
 	return "", fmt.Errorf("unknown os %q: set it with: fleet-central machine add NAME --os darwin|linux|windows", osName)
 }
 
+// checkInstallableBin refuses a bin override that the installer cannot
+// produce: it writes fleet-central (fleet-central.exe on Windows) into the
+// folder, so any other file name would never be the binary that sync probes.
+func checkInstallableBin(osName, bin string) error {
+	if bin == "" {
+		return nil
+	}
+	base := bin
+	if i := strings.LastIndexAny(bin, `/\`); i >= 0 {
+		base = bin[i+1:]
+	}
+	if osName == "windows" {
+		if l := strings.ToLower(base); l == "fleet-central.exe" || l == "fleet-central" {
+			return nil
+		}
+		return fmt.Errorf("bin %q is not named fleet-central.exe: sync installs fleet-central.exe into the folder of bin, so it cannot update this binary (rename it or install it yourself)", bin)
+	}
+	if base == "fleet-central" {
+		return nil
+	}
+	return fmt.Errorf("bin %q is not named fleet-central: sync installs fleet-central into the folder of bin, so it cannot update this binary (rename it or install it yourself)", bin)
+}
+
 // binDir is the folder of a remote binary path (either slash), or "" when the
 // path is a bare command name.
 func binDir(bin string) string {
@@ -198,6 +221,11 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 		osName := m.OS
 		if osName == "" {
 			osName = v.OS
+		}
+		if err := checkInstallableBin(osName, m.binOverride()); err != nil {
+			r.say("failed %v", err)
+			r.Bad = true
+			return r
 		}
 		cmdline, err := installCmd(osName, version, binDir(m.binOverride()))
 		if err != nil {
