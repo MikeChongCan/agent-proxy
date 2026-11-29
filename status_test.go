@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -161,5 +162,62 @@ func TestStatusRemoteTimeout(t *testing.T) {
 	inflight.Wait() // the slow ssh call ends before the fake is removed
 	if !strings.Contains(out.String(), "no answer in") || !strings.Contains(out.String(), "unreachable") {
 		t.Errorf("timeout row missing:\n%s", out.String())
+	}
+}
+
+func TestStatusTimeoutCancelsSSHAndLocalProbe(t *testing.T) {
+	setHome(t)
+	old := statusTimeout
+	statusTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { statusTimeout = old })
+
+	// the fake ssh blocks until its context is cancelled (a real ssh would be killed)
+	canceled := make(chan struct{}, 1)
+	oldSSH := runSSH
+	runSSH = func(ctx context.Context, target string, tty bool, stdin []byte, args ...string) ([]byte, []byte, int, error) {
+		select {
+		case <-ctx.Done():
+			canceled <- struct{}{}
+			return nil, nil, -1, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return []byte(`[]`), nil, 0, nil
+		}
+	}
+	t.Cleanup(func() { runSSH = oldSSH })
+	start := time.Now()
+	_, err := remoteStatus(Machine{Name: "slow", SSH: "slow"})
+	if err == nil || !strings.Contains(err.Error(), "no answer") {
+		t.Fatalf("err = %v", err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("the ssh process was not cancelled after the timeout")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Error("remoteStatus did not return at the timeout")
+	}
+
+	// the local probe has a deadline too, and the request is cancelled
+	gone := make(chan struct{}, 1)
+	useHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			gone <- struct{}{}
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	start = time.Now()
+	rows, total, failed, err := collectStatus(false, time.Now())
+	if err != nil || total != 1 || failed != 1 || len(rows) != 1 || rows[0].Status != "unreachable" {
+		t.Fatalf("rows=%v failed=%d err=%v", rows, failed, err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Error("the local probe has no deadline")
+	}
+	select {
+	case <-gone:
+	case <-time.After(time.Second):
+		t.Error("the local request was not cancelled")
 	}
 }

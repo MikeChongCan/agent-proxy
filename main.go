@@ -408,7 +408,13 @@ func (c *client) alive() bool {
 }
 
 func (c *client) do(method, path string, body, out any) error {
-	_, err := c.doStatus(method, path, body, out)
+	_, err := c.doStatus(context.Background(), method, path, body, out)
+	return err
+}
+
+// doCtx is do with a context (a deadline or a cancel).
+func (c *client) doCtx(ctx context.Context, method, path string, body, out any) error {
+	_, err := c.doStatus(ctx, method, path, body, out)
 	return err
 }
 
@@ -416,13 +422,13 @@ func (c *client) do(method, path string, body, out any) error {
 // "no session" error.
 var errRouteNotFound = errors.New("404 page not found")
 
-func (c *client) doStatus(method, path string, body, out any) (int, error) {
+func (c *client) doStatus(ctx context.Context, method, path string, body, out any) (int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, "http://agentproxy"+path, rd)
+	req, _ := http.NewRequestWithContext(ctx, method, "http://agentproxy"+path, rd)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("daemon not reachable (%v) — start it with: fleet-central serve --daemon", err)
@@ -867,7 +873,7 @@ func openInDaemon(key string, targets []string, focus bool) ([]OpenResult, error
 			req["herdr_socket"] = os.Getenv("HERDR_SOCKET_PATH")
 		}
 	}
-	code, err := newClient().doStatus("POST", "/v1/sessions/"+url.PathEscape(key)+"/open", req, &res)
+	code, err := newClient().doStatus(context.Background(), "POST", "/v1/sessions/"+url.PathEscape(key)+"/open", req, &res)
 	if code == http.StatusNotFound && errors.Is(err, errRouteNotFound) {
 		return nil, errOldDaemon
 	}

@@ -75,9 +75,9 @@ func sortStatusRows(rows []StatusRow) {
 	})
 }
 
-func localStatus() ([]SessionInfo, error) {
+func localStatus(ctx context.Context) ([]SessionInfo, error) {
 	var list []SessionInfo
-	if err := newClient().do("GET", "/v1/sessions", nil, &list); err != nil {
+	if err := newClient().doCtx(ctx, "GET", "/v1/sessions", nil, &list); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -85,13 +85,16 @@ func localStatus() ([]SessionInfo, error) {
 
 // remoteStatus runs `ls --json` on a machine, with a timeout.
 func remoteStatus(m Machine) ([]SessionInfo, error) {
+	// the timeout also kills the ssh process
+	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
+	defer cancel()
 	type res struct {
 		list []SessionInfo
 		err  error
 	}
 	ch := make(chan res, 1)
 	go func() {
-		so, se, code, err := sshExec(context.Background(), m, []string{"ls", "--json"}, nil)
+		so, se, code, err := sshExec(ctx, m, []string{"ls", "--json"}, nil)
 		if err != nil {
 			ch <- res{nil, err}
 			return
@@ -110,7 +113,7 @@ func remoteStatus(m Machine) ([]SessionInfo, error) {
 	select {
 	case r := <-ch:
 		return r.list, r.err
-	case <-time.After(statusTimeout):
+	case <-ctx.Done():
 		return nil, fmt.Errorf("no answer in %s", statusTimeout)
 	}
 }
@@ -140,7 +143,9 @@ func collectStatus(all bool, now time.Time) (rows []StatusRow, total, failed int
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		list, err := localStatus()
+		ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
+		defer cancel()
+		list, err := localStatus(ctx)
 		set(0, localMachine, list, err)
 	}()
 	for i, m := range machines {
