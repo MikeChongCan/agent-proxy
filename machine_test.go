@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -39,7 +40,7 @@ func fakeSSH(t *testing.T, h func(c sshCall) sshReply) *fakeSSHHost {
 	t.Helper()
 	f := &fakeSSHHost{}
 	old := runSSH
-	runSSH = func(target string, tty bool, stdin []byte, args ...string) ([]byte, []byte, int, error) {
+	runSSH = func(ctx context.Context, target string, tty bool, stdin []byte, args ...string) ([]byte, []byte, int, error) {
 		c := sshCall{target: target, tty: tty, stdin: stdin, args: args}
 		f.mu.Lock()
 		f.calls = append(f.calls, c)

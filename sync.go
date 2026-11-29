@@ -4,6 +4,7 @@ package main
 // docs/design/fleet-subcommands.md).
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -111,7 +112,8 @@ func cmdSync(args []string) error {
 
 func syncOne(m Machine, check, profiles bool) SyncResult {
 	r := SyncResult{Machine: m.Name}
-	v, err := detectRemote(m)
+	ctx := context.Background()
+	v, err := detectRemote(ctx, m)
 	missing := isMissingErr(err)
 	switch {
 	case missing:
@@ -142,7 +144,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 			return r
 		}
 		// runSSH, not sshRun: exit 127 here means curl or sh is missing, not our binary
-		_, se, code, err := runSSH(m.SSH, false, nil, cmdline)
+		_, se, code, err := runSSH(ctx, m.SSH, false, nil, cmdline)
 		if err == nil && code != 0 {
 			err = fmt.Errorf("installer exit %d: %s", code, firstLine(se, "no output"))
 		}
@@ -151,7 +153,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 			r.Bad = true
 			return r
 		}
-		nv, err := detectRemote(m)
+		nv, err := detectRemote(ctx, m)
 		if err != nil || nv.Version != version {
 			got := "no fleet-central"
 			if err == nil {
@@ -178,6 +180,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 // and lists key files (env_files) that are missing there. The key files are
 // never copied.
 func syncProfiles(m Machine, r *SyncResult) error {
+	ctx := context.Background()
 	b, err := os.ReadFile(profilesPath())
 	if err != nil {
 		return fmt.Errorf("read %s: %w", profilesPath(), err)
@@ -186,7 +189,7 @@ func syncProfiles(m Machine, r *SyncResult) error {
 	if err != nil {
 		return err
 	}
-	_, se, code, err := sshExec(m, []string{"__write-profiles"}, b)
+	_, se, code, err := sshExec(ctx, m, []string{"__write-profiles"}, b)
 	if err != nil {
 		return err
 	}
@@ -198,7 +201,7 @@ func syncProfiles(m Machine, r *SyncResult) error {
 		if len(ps[name].EnvFiles) == 0 {
 			continue
 		}
-		so, se, code, err := sshExec(m, []string{"profile", "show", name, "--json"}, nil)
+		so, se, code, err := sshExec(ctx, m, []string{"profile", "show", name, "--json"}, nil)
 		if err != nil {
 			return err
 		}

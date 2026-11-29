@@ -4,6 +4,7 @@ package main
 // docs/design/fleet-subcommands.md).
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -90,7 +91,7 @@ func remoteStatus(m Machine) ([]SessionInfo, error) {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		so, se, code, err := sshExec(m, []string{"ls", "--json"}, nil)
+		so, se, code, err := sshExec(context.Background(), m, []string{"ls", "--json"}, nil)
 		if err != nil {
 			ch <- res{nil, err}
 			return

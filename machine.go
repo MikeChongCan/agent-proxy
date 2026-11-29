@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -135,14 +136,14 @@ func (e errExit) Error() string { return e.Msg }
 // returned). Otherwise stdin is the given bytes and stdout/stderr are
 // returned. code is the exit code of ssh (255 = ssh itself failed); err is set
 // only when ssh could not be started. Tests replace it.
-var runSSH = func(target string, tty bool, stdin []byte, args ...string) ([]byte, []byte, int, error) {
+var runSSH = func(ctx context.Context, target string, tty bool, stdin []byte, args ...string) ([]byte, []byte, int, error) {
 	a := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}
 	if tty {
 		a = append(a, "-t")
 	}
 	a = append(a, target)
 	a = append(a, args...)
-	cmd := exec.Command("ssh", a...)
+	cmd := exec.CommandContext(ctx, "ssh", a...)
 	var so, se bytes.Buffer
 	if tty {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -188,7 +189,7 @@ func (e *missingBinErr) Error() string {
 // sshExec runs argv on machine m through __exec. The returned error is for a
 // transport failure (ssh failed, binary missing); a command that ran and
 // failed gives its exit code.
-func sshExec(m Machine, argv []string, stdin []byte) (stdout, stderr []byte, code int, err error) {
+func sshExec(ctx context.Context, m Machine, argv []string, stdin []byte) (stdout, stderr []byte, code int, err error) {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return nil, nil, 0, fmt.Errorf("machine %s: bad ssh target %q", m.Name, m.SSH)
 	}
@@ -197,12 +198,12 @@ func sshExec(m Machine, argv []string, stdin []byte) (stdout, stderr []byte, cod
 		req.Stdin = base64.StdEncoding.EncodeToString(stdin)
 	}
 	b, _ := json.Marshal(req)
-	return sshRun(m, b, remoteBin(m), "__exec")
+	return sshRun(ctx, m, b, remoteBin(m), "__exec")
 }
 
 // sshRun runs a remote command and maps transport failures to errors.
-func sshRun(m Machine, stdin []byte, args ...string) (stdout, stderr []byte, code int, err error) {
-	stdout, stderr, code, err = runSSH(m.SSH, false, stdin, args...)
+func sshRun(ctx context.Context, m Machine, stdin []byte, args ...string) (stdout, stderr []byte, code int, err error) {
+	stdout, stderr, code, err = runSSH(ctx, m.SSH, false, stdin, args...)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("ssh %s: %w", m.Name, err)
 	}
@@ -298,7 +299,7 @@ func runOn(host, cmd string, args []string) error {
 	if !onAllowed(cmd, args) {
 		return fmt.Errorf("--on does not work with %q (it works with: spawn ls send text wait kill rm open profile ls account ls|pick version attach)", strings.TrimSpace(cmd+" "+firstPositional(args)))
 	}
-	so, se, code, err := sshExec(m, append([]string{cmd}, args...), nil)
+	so, se, code, err := sshExec(context.Background(), m, append([]string{cmd}, args...), nil)
 	if err != nil {
 		return err
 	}
@@ -345,7 +346,7 @@ func attachOn(m Machine, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, _, code, err := runSSH(m.SSH, true, nil, argv...)
+	_, _, code, err := runSSH(context.Background(), m.SSH, true, nil, argv...)
 	if err != nil {
 		return fmt.Errorf("ssh %s: %w", m.Name, err)
 	}
@@ -493,7 +494,7 @@ func machineAdd(args []string) error {
 		return fmt.Errorf("invalid --os %q: use darwin, linux or windows", m.OS)
 	}
 	if m.OS == "" {
-		v, err := detectRemote(m)
+		v, err := detectRemote(context.Background(), m)
 		if err != nil {
 			return fmt.Errorf("cannot detect the OS of %s (%v): pass --os darwin|linux|windows", m.Name, err)
 		}
@@ -554,11 +555,11 @@ type RemoteVersion struct {
 
 // detectRemote runs `fleet-central version --json` on a machine, directly
 // (not through __exec, so it also works with an older binary).
-func detectRemote(m Machine) (RemoteVersion, error) {
+func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return RemoteVersion{}, fmt.Errorf("bad ssh target %q", m.SSH)
 	}
-	so, se, code, err := sshRun(m, nil, remoteBin(m), "version", "--json")
+	so, se, code, err := sshRun(ctx, m, nil, remoteBin(m), "version", "--json")
 	if err != nil {
 		return RemoteVersion{}, err
 	}
