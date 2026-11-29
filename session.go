@@ -64,6 +64,14 @@ type SpawnOpts struct {
 	Rows   uint16            `json:"rows,omitempty"`
 	Mirror string            `json:"mirror,omitempty"` // "" = daemon default, "none", "herdr", "hc", "rex", or a list like "hc,rex"
 	Origin string            `json:"origin,omitempty"` // free-form: "cli", "rex", "herdr-plugin"...
+	// Profile names a launch profile in the daemon's own profiles file. The
+	// profile's cmd comes first and Cmd is appended to it.
+	Profile string `json:"profile,omitempty"`
+	// Account is the Claude account name the CLI chose (recorded in SessionInfo).
+	// It also makes the daemon ignore the profile's config_dir.
+	Account string `json:"account,omitempty"`
+	// Unset lists environment variables removed from the child.
+	Unset []string `json:"unset,omitempty"`
 }
 
 type SessionInfo struct {
@@ -74,6 +82,8 @@ type SessionInfo struct {
 	Cwd      string    `json:"cwd"`
 	PID      int       `json:"pid"`
 	Origin   string    `json:"origin,omitempty"`
+	Profile  string    `json:"profile,omitempty"`
+	Account  string    `json:"account,omitempty"`
 	Created  time.Time `json:"created"`
 	Status   string    `json:"status"`           // working | idle | blocked | exited
 	Source   string    `json:"source,omitempty"` // heuristic | osc: where the live status comes from
@@ -122,6 +132,7 @@ type sub struct {
 
 type Session struct {
 	ID, Name, Agent, Cwd, Origin string
+	Profile, Account             string
 	Cmd                          []string
 	Created                      time.Time
 
@@ -186,7 +197,7 @@ func (s *Session) infoLocked() *SessionInfo {
 	pid := s.proc.Pid()
 	return &SessionInfo{
 		ID: s.ID, Name: s.Name, Agent: s.Agent, Cmd: s.Cmd, Cwd: s.Cwd, PID: pid, Origin: s.Origin,
-		Created: s.Created, Status: s.status, Source: s.source, Exited: s.exited, ExitCode: s.exitCode,
+		Profile: s.Profile, Account: s.Account, Created: s.Created, Status: s.status, Source: s.source, Exited: s.exited, ExitCode: s.exitCode,
 		Cols: s.cols, Rows: s.rows, Clients: len(s.subs), Bytes: s.ring.total,
 	}
 }
@@ -325,7 +336,7 @@ func (s *Session) scanOSCLocked(data []byte) {
 // onOSC7501Locked applies one OSC 7501 payload. A record without a valid
 // state is ignored and does not make the OSC status authoritative. So is a
 // record whose msg is not base64: hc and Rex reject such a record, and
-// agent-proxy must not show a state the hosts never see.
+// fleet-central must not show a state the hosts never see.
 func (s *Session) onOSC7501Locked(payload string) {
 	st, valid := parseOSC7501(payload)
 	if !valid {
@@ -810,6 +821,10 @@ func (m *Manager) nameTakenLocked(name string) bool {
 }
 
 func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
+	o, err := o.withProfile()
+	if err != nil {
+		return nil, err
+	}
 	if len(o.Cmd) == 0 {
 		o.Cmd = defaultShell()
 	}
@@ -848,7 +863,8 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 		return nil, fmt.Errorf("start %v: %w", o.Cmd, err)
 	}
 	s := &Session{
-		ID: id, Name: o.Name, Agent: agent, Cwd: cwd, Origin: o.Origin, Cmd: o.Cmd, Created: time.Now(),
+		ID: id, Name: o.Name, Agent: agent, Cwd: cwd, Origin: o.Origin, Profile: o.Profile, Account: o.Account,
+		Cmd: o.Cmd, Created: time.Now(),
 		mgr: m, proc: proc, ring: newRing(m.cfg.Scrollback), subs: map[*sub]struct{}{},
 		cols: o.Cols, rows: o.Rows, lastOut: time.Now(), status: "working", source: "heuristic",
 		readDone: make(chan struct{}), done: make(chan struct{}),
@@ -859,7 +875,8 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 
 	go s.readLoop()
 	go s.waitLoop()
-	log.Printf("session %s (%s) started: %v pid=%d origin=%s", s.Name, id, o.Cmd, proc.Pid(), o.Origin)
+	// argv, profile and account names only: env values (env_files) are never logged
+	log.Printf("session %s (%s) started: %v pid=%d origin=%s profile=%s account=%s", s.Name, id, o.Cmd, proc.Pid(), o.Origin, o.Profile, o.Account)
 	m.emit(Event{Type: "session.created", Session: s.Info()})
 
 	mirror := o.Mirror
@@ -1057,9 +1074,13 @@ func childEnv(o SpawnOpts, id string) []string {
 	}
 	var env []string
 	has := map[string]bool{}
+	unset := map[string]bool{}
+	for _, k := range o.Unset {
+		unset[k] = true
+	}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if drop(k) {
+		if drop(k) || unset[k] {
 			continue
 		}
 		if _, over := o.Env[k]; over {

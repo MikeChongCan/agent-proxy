@@ -1,4 +1,4 @@
-// agent-proxy: one daemon owns the PTYs of your terminal / coding-agent CLIs
+// fleet-central: one daemon owns the PTYs of your terminal / coding-agent CLIs
 // (claude, codex, amp, shells...). herdr panes, herdr-core terminals, Rex and
 // the CLI all attach to the same live session and can all type into it.
 package main
@@ -37,27 +37,40 @@ import (
 var version = "0.1.0-dev"
 
 func usage() {
-	fmt.Fprint(os.Stderr, `agent-proxy `+version+` — share live agent terminals between herdr, herdr-core, Rex and you
+	fmt.Fprint(os.Stderr, `fleet-central `+version+` — share live agent terminals between herdr, herdr-core, Rex and you
 
 daemon:
-  agent-proxy serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...]
-  agent-proxy serve --daemon ...         start in background if not already running
+  fleet-central serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...]
+  fleet-central serve --daemon ...         start in background if not already running
 
 sessions:
-  agent-proxy run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
-  agent-proxy spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
-  agent-proxy attach [--passive] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
-  agent-proxy ls [--json]
-  agent-proxy send NAME [--submit] [--keys enter,esc] [TEXT...]
-  agent-proxy text NAME [--lines 50]
-  agent-proxy wait NAME [--until idle|working|blocked|attention] [--timeout 10m]
-  agent-proxy kill NAME | rm NAME
+  fleet-central run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
+  fleet-central spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
+  fleet-central spawn --profile P [--account auto|main|N] [-- extra args]  start a launch profile
+  fleet-central attach [--passive] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
+  fleet-central ls [--json]
+  fleet-central send NAME [--submit] [--keys enter,esc] [TEXT...]
+  fleet-central text NAME [--lines 50]
+  fleet-central wait NAME [--until idle|working|blocked|attention] [--timeout 10m]
+  fleet-central kill NAME | rm NAME
+  fleet-central carry NAME [--lines 400] [--profile P] [--account A] [--name NEW] [--kill-old]
+                                         hand a session over to a new one
+
+fleet:
+  fleet-central profile ls|show [NAME] [--json]     launch profiles (~/.agentproxy/profiles.json)
+  fleet-central account ls|pick [--json]            Claude accounts and their quota left
+  fleet-central machine add NAME [--ssh T] [--os darwin|linux|windows] | ls | rm NAME
+  fleet-central status [--all] [--json]             sessions of this machine (--all: every machine)
+  fleet-central sync [--check] [--on NAME] [--profiles]   put this release on the machines
+  --on NAME after spawn ls send text wait kill rm open profile ls account ls|pick version
+  fleet-central attach --on NAME X                  attach over ssh
 
 integration:
-  agent-proxy open NAME|ID --in hc,rex,herdr   open a session in hosts (exists/focused if it is open)
-  agent-proxy herdr-open NAME            same as: open NAME --in herdr
-  agent-proxy pick [--herdr]             interactive picker (used by the herdr plugin popup)
-  agent-proxy token                      print the HTTP API token (for Rex)
+  fleet-central open NAME|ID --in hc,rex,herdr   open a session in hosts (exists/focused if it is open)
+  fleet-central herdr-open NAME            same as: open NAME --in herdr
+  fleet-central pick [--herdr]             interactive picker (used by the herdr plugin popup)
+  fleet-central token                      print the HTTP API token (for Rex)
+  fleet-central version [--json]
 `)
 }
 
@@ -117,13 +130,26 @@ func debugf(f string, a ...any) {
 func selfPath() string {
 	p, err := os.Executable()
 	if err != nil {
-		return "agent-proxy"
+		return "fleet-central"
 	}
 	return p
 }
 
+// outW and errW are where the fleet subcommands print. Tests replace them.
+var (
+	outW io.Writer = os.Stdout
+	errW io.Writer = os.Stderr
+)
+
 func die(err error) {
-	fmt.Fprintln(os.Stderr, "agent-proxy:", err)
+	var ee errExit
+	if errors.As(err, &ee) {
+		if ee.Msg != "" {
+			fmt.Fprintln(os.Stderr, "fleet-central:", ee.Msg)
+		}
+		os.Exit(ee.Code)
+	}
+	fmt.Fprintln(os.Stderr, "fleet-central:", err)
 	os.Exit(1)
 }
 
@@ -132,7 +158,22 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	cmd, args := os.Args[1], os.Args[2:]
+	if err := dispatch(os.Args[1], os.Args[2:]); err != nil {
+		die(err)
+	}
+}
+
+// dispatch runs one command. __exec calls it again with the argv it received.
+func dispatch(cmd string, args []string) error {
+	if cmd != "sync" && cmd != "machine" {
+		host, rest, err := extractOn(args)
+		if err != nil {
+			return err
+		}
+		if host != "" {
+			return runOn(host, cmd, rest)
+		}
+	}
 	var err error
 	switch cmd {
 	case "serve":
@@ -159,22 +200,48 @@ func main() {
 		err = cmdHerdrOpen(args)
 	case "pick":
 		err = cmdPick(args)
+	case "profile":
+		err = cmdProfile(args)
+	case "account":
+		err = cmdAccount(args)
+	case "machine":
+		err = cmdMachine(args)
+	case "status":
+		err = cmdStatus(args)
+	case "sync":
+		err = cmdSync(args)
+	case "carry":
+		err = cmdCarry(args)
+	case "__exec":
+		err = cmdExec(stdinR)
+	case "__write-profiles":
+		err = cmdWriteProfiles()
 	case "token":
 		var t string
 		if t, err = loadToken(); err == nil {
-			fmt.Println(t)
+			fmt.Fprintln(outW, t)
 		}
 	case "version", "--version":
-		fmt.Println(version)
+		err = cmdVersion(args)
 	case "help", "-h", "--help":
 		usage()
 	default:
 		usage()
-		os.Exit(2)
+		return errExit{Code: 2}
 	}
-	if err != nil {
-		die(err)
+	return err
+}
+
+// cmdVersion prints the version; --json adds the OS and CPU (sync and
+// machine add read it on the remote side).
+func cmdVersion(args []string) error {
+	for _, a := range args {
+		if a == "--json" || a == "-json" {
+			return printJSON(RemoteVersion{Version: version, OS: runtime.GOOS, Arch: runtime.GOARCH})
+		}
 	}
+	fmt.Fprintln(outW, version)
+	return nil
 }
 
 // ---------- serve ----------
@@ -183,7 +250,7 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", envOr("AGENTPROXY_LISTEN", "127.0.0.1:7777"), "TCP address for the HTTP/WS API (\"\" to disable)")
 	rex := fs.String("rex", os.Getenv("AGENTPROXY_REX_URL"), "Rex WebSocket URL to dial out to (optional)")
-	rexToken := fs.String("rex-token", os.Getenv("AGENTPROXY_REX_TOKEN"), "bearer token sent to Rex (default: agent-proxy token)")
+	rexToken := fs.String("rex-token", os.Getenv("AGENTPROXY_REX_TOKEN"), "bearer token sent to Rex (default: fleet-central token)")
 	mirror := fs.String("mirror", envOr("AGENTPROXY_MIRROR", "none"), "auto-open new sessions in: none|herdr|hc|rex, or a list like hc,rex")
 	scroll := fs.Int("scrollback", 4<<20, "scrollback bytes kept per session")
 	idle := fs.Duration("idle-after", 1500*time.Millisecond, "no output for this long => status idle")
@@ -234,7 +301,7 @@ func cmdServe(args []string) error {
 	}
 	_ = os.Chmod(sp, 0o600)
 	go func() { log.Fatal((&http.Server{Handler: logRequests(api.Handler(false))}).Serve(ul)) }()
-	log.Printf("agent-proxy %s listening on unix:%s", version, sp)
+	log.Printf("fleet-central %s listening on unix:%s", version, sp)
 
 	if *listen != "" {
 		host, _, _ := net.SplitHostPort(*listen)
@@ -246,7 +313,7 @@ func cmdServe(args []string) error {
 			return err
 		}
 		go func() { log.Fatal((&http.Server{Handler: logRequests(api.Handler(true))}).Serve(tl)) }()
-		log.Printf("HTTP/WS API on http://%s (token: agent-proxy token)", *listen)
+		log.Printf("HTTP/WS API on http://%s (token: fleet-central token)", *listen)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -319,7 +386,8 @@ func ensureDaemon(serveArgs []string) error {
 
 type client struct{ hc *http.Client }
 
-func newClient() *client {
+// newClient is a variable so tests can point the client at a test server.
+var newClient = func() *client {
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", sockPath())
@@ -357,7 +425,7 @@ func (c *client) doStatus(method, path string, body, out any) (int, error) {
 	req, _ := http.NewRequest(method, "http://agentproxy"+path, rd)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("daemon not reachable (%v) — start it with: agent-proxy serve --daemon", err)
+		return 0, fmt.Errorf("daemon not reachable (%v) — start it with: fleet-central serve --daemon", err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -398,12 +466,14 @@ func cmdRun(args []string, attach bool) error {
 	}
 	mirror := fs.String("mirror", def, "open in: none|herdr|hc|rex, or a list like hc,rex (spawn default: daemon setting)")
 	origin := fs.String("origin", "cli", "origin label (herdr-plugin focuses the new herdr tab)")
+	profile := fs.String("profile", "", "launch profile (see: profile ls); the args after -- are added to its command")
+	account := fs.String("account", "", "Claude account: auto|main|N (see: account ls)")
 	var env multiFlag
 	fs.Var(&env, "env", "KEY=VALUE (repeatable)")
 	_ = fs.Parse(args)
 	argv := fs.Args()
-	if len(argv) == 0 {
-		return errors.New("missing command, e.g. agent-proxy " + name + " -- claude")
+	if len(argv) == 0 && *profile == "" {
+		return errors.New("missing command, e.g. fleet-central " + name + " -- claude")
 	}
 	if *cwd == "" && *cwdHerdr {
 		if *cwd = cwdFromHerdrContext(); *cwd == "" {
@@ -419,7 +489,12 @@ func cmdRun(args []string, attach bool) error {
 	if err := ensureDaemon(nil); err != nil {
 		return err
 	}
-	o := SpawnOpts{Name: *sname, Cmd: argv, Cwd: *cwd, Mirror: *mirror, Origin: *origin, Env: env.m()}
+	o := SpawnOpts{Name: *sname, Cmd: argv, Cwd: *cwd, Mirror: *mirror, Origin: *origin, Env: env.m(), Profile: *profile}
+	if *account != "" {
+		if err := applyAccount(&o, *account); err != nil {
+			return err
+		}
+	}
 	if attach && pty.IsTerminal(os.Stdout) {
 		o.Cols, o.Rows, _ = pty.GetSize(os.Stdout)
 	}
@@ -428,9 +503,7 @@ func cmdRun(args []string, attach bool) error {
 		return err
 	}
 	if !attach {
-		b, _ := json.MarshalIndent(info, "", "  ")
-		fmt.Println(string(b))
-		return nil
+		return printJSON(info)
 	}
 	return attachSession(info.ID, 0, false, true, false)
 }
@@ -494,7 +567,7 @@ func cmdAttach(args []string) error {
 		os.Setenv("AGENTPROXY_SOCK", *sock)
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: agent-proxy attach NAME")
+		return errors.New("usage: fleet-central attach NAME")
 	}
 	return attachSession(fs.Arg(0), *replay, *passive, !*noDetach, *osc)
 }
@@ -538,7 +611,7 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 		restore()
 		rep.finish()
 		if msg != "" {
-			fmt.Fprintf(os.Stderr, "\r\n[agent-proxy] %s\r\n", msg)
+			fmt.Fprintf(os.Stderr, "\r\n[fleet-central] %s\r\n", msg)
 		}
 		os.Exit(code)
 	}
@@ -608,7 +681,7 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 					finish(fmt.Sprintf("%s exited (code %d)", name, m.Code), m.Code)
 				case "overflow":
 					out.Flush()
-					finish("terminal too slow, dropped; reattach with: agent-proxy attach "+rep.sessionID, 1)
+					finish("terminal too slow, dropped; reattach with: fleet-central attach "+rep.sessionID, 1)
 				}
 			}
 		}
@@ -639,21 +712,26 @@ func cmdLs(args []string) error {
 		return err
 	}
 	if *asJSON {
-		b, _ := json.MarshalIndent(list, "", "  ")
-		fmt.Println(string(b))
-		return nil
+		return printJSON(list)
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tID\tSTATUS\tCLIENTS\tAGE\tCWD\tCMD")
+	tw := tabwriter.NewWriter(outW, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tID\tSTATUS\tCLIENTS\tAGE\tACCOUNT\tPROFILE\tCWD\tCMD")
 	for _, s := range list {
 		st := s.Status
 		if s.Exited {
 			st = fmt.Sprintf("exited(%d)", s.ExitCode)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n", s.Name, s.ID, st, s.Clients,
-			time.Since(s.Created).Round(time.Second), s.Cwd, strings.Join(s.Cmd, " "))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", s.Name, s.ID, st, s.Clients,
+			time.Since(s.Created).Round(time.Second), dash(s.Account), dash(s.Profile), s.Cwd, strings.Join(s.Cmd, " "))
 	}
 	return tw.Flush()
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 // Go's flag package stops at the first positional, so pull flags out of any position.
@@ -685,7 +763,7 @@ func cmdSend(args []string) error {
 	keys := fs.String("keys", "", "comma-separated keys: enter,esc,ctrl+c,up,tab...")
 	_ = fs.Parse(fl)
 	if len(pos) < 1 {
-		return errors.New("usage: agent-proxy send NAME [--submit] [--keys k1,k2] [TEXT...]")
+		return errors.New("usage: fleet-central send NAME [--submit] [--keys k1,k2] [TEXT...]")
 	}
 	c := Cmd{Text: strings.Join(pos[1:], " "), Submit: *submit}
 	if *keys != "" {
@@ -700,13 +778,13 @@ func cmdText(args []string) error {
 	lines := fs.Int("lines", 50, "lines")
 	_ = fs.Parse(fl)
 	if len(pos) != 1 {
-		return errors.New("usage: agent-proxy text NAME [--lines N]")
+		return errors.New("usage: fleet-central text NAME [--lines N]")
 	}
-	var s string
-	if err := newClient().do("GET", fmt.Sprintf("/v1/sessions/%s/text?lines=%d", url.PathEscape(pos[0]), *lines), nil, &s); err != nil {
+	s, err := fetchText(newClient(), pos[0], *lines)
+	if err != nil {
 		return err
 	}
-	fmt.Print(s)
+	fmt.Fprint(outW, s)
 	return nil
 }
 
@@ -717,20 +795,20 @@ func cmdWait(args []string) error {
 	to := fs.Duration("timeout", 0, "timeout (0 = forever)")
 	_ = fs.Parse(fl)
 	if len(pos) != 1 {
-		return errors.New("usage: agent-proxy wait NAME [--until idle] [--timeout 10m]")
+		return errors.New("usage: fleet-central wait NAME [--until idle] [--timeout 10m]")
 	}
 	var info SessionInfo
 	err := newClient().do("POST", "/v1/sessions/"+url.PathEscape(pos[0])+"/wait", Cmd{Until: *until, TimeoutMs: int(to.Milliseconds())}, &info)
 	if err != nil {
 		return err
 	}
-	fmt.Println(info.Status)
+	fmt.Fprintln(outW, info.Status)
 	return nil
 }
 
 func cmdKill(cmd string, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: agent-proxy %s NAME", cmd)
+		return fmt.Errorf("usage: fleet-central %s NAME", cmd)
 	}
 	if cmd == "rm" {
 		return newClient().do("DELETE", "/v1/sessions/"+url.PathEscape(args[0]), nil, nil)
@@ -745,18 +823,18 @@ func cmdOpen(args []string) error {
 	asJSON := fs.Bool("json", false, "JSON output")
 	_ = fs.Parse(fl)
 	if len(pos) != 1 || *in == "" {
-		return errors.New("usage: agent-proxy open NAME|ID --in hc,rex,herdr")
+		return errors.New("usage: fleet-central open NAME|ID --in hc,rex,herdr")
 	}
 	res, err := openInDaemon(pos[0], splitTargets(*in), true)
 	if errors.Is(err, errOldDaemon) {
-		return errors.New("daemon too old: restart it (agent-proxy serve --daemon after stopping the old one)")
+		return errors.New("daemon too old: restart it (fleet-central serve --daemon after stopping the old one)")
 	}
 	if err != nil {
 		return err
 	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(res, "", "  ")
-		fmt.Println(string(b))
+		fmt.Fprintln(outW, string(b))
 	}
 	failed := false
 	for _, r := range res {
@@ -764,7 +842,7 @@ func cmdOpen(args []string) error {
 			failed = true
 			fmt.Fprintf(os.Stderr, "%s: error: %s\n", r.Target, r.Error)
 		} else if !*asJSON {
-			fmt.Printf("%s: %s\n", r.Target, r.Action)
+			fmt.Fprintf(outW, "%s: %s\n", r.Target, r.Action)
 		}
 	}
 	if failed {
@@ -798,7 +876,7 @@ func openInDaemon(key string, targets []string, focus bool) ([]OpenResult, error
 
 func cmdHerdrOpen(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: agent-proxy herdr-open NAME")
+		return errors.New("usage: fleet-central herdr-open NAME")
 	}
 	return openHerdr(args[0])
 }
@@ -838,7 +916,7 @@ func cmdPick(args []string) error {
 		return err
 	}
 	if len(list) == 0 {
-		fmt.Println("no agent-proxy sessions. start one: agent-proxy spawn -- claude")
+		fmt.Println("no fleet-central sessions. start one: fleet-central spawn -- claude")
 		time.Sleep(2 * time.Second)
 		return nil
 	}

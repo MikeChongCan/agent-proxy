@@ -1,0 +1,581 @@
+package main
+
+// Machines and --on HOST (docs/design/fleet-subcommands.md, section 3).
+//
+// A remote call is: ssh -o BatchMode=yes -o ConnectTimeout=10 TARGET
+// <fleet-central> __exec, with the real argv as JSON on stdin. No shell
+// quoting is needed, which matters most for Windows cmd.exe.
+//
+// Testing and special installs: the remote binary is, in this order, the
+// machine's "bin" field, $AGENTPROXY_REMOTE_BIN, or "fleet-central". The
+// machine's "env" field is set in the remote process before the command
+// runs (for example AGENTPROXY_HOME and AGENTPROXY_LISTEN for a separate
+// remote daemon). The path of the binary must have no spaces.
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"text/tabwriter"
+)
+
+// Machine is one entry of machines.json.
+type Machine struct {
+	Name string            `json:"name"`
+	SSH  string            `json:"ssh"`
+	OS   string            `json:"os,omitempty"`
+	Bin  string            `json:"bin,omitempty"` // remote binary (default: fleet-central)
+	Env  map[string]string `json:"env,omitempty"` // env set for remote commands
+}
+
+type machinesFile struct {
+	Machines []Machine `json:"machines"`
+}
+
+var (
+	machineNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	// a word that is safe in a remote command line and as an ssh target
+	sshTargetRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@:%+\[\]-]*$`)
+)
+
+func machinesPath() string { return filepath.Join(homeDir(), "machines.json") }
+
+func loadMachines() ([]Machine, error) {
+	b, err := os.ReadFile(machinesPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var f machinesFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, fmt.Errorf("%s: %w", machinesPath(), err)
+	}
+	return f.Machines, nil
+}
+
+func saveMachines(ms []Machine) error {
+	if err := os.MkdirAll(homeDir(), 0o700); err != nil {
+		return err
+	}
+	if ms == nil {
+		ms = []Machine{}
+	}
+	b, _ := json.MarshalIndent(machinesFile{Machines: ms}, "", "  ")
+	return writeFileAtomic(machinesPath(), append(b, '\n'), 0o600)
+}
+
+// writeFileAtomic writes next to the target and renames, so a reader never
+// sees half a file. The mode applies to the new file.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if err := errors.Join(werr, cerr, os.Chmod(name, mode)); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+func findMachine(name string) (Machine, error) {
+	ms, err := loadMachines()
+	if err != nil {
+		return Machine{}, err
+	}
+	for _, m := range ms {
+		if m.Name == name {
+			return m, nil
+		}
+	}
+	return Machine{}, fmt.Errorf("no machine %q (see: fleet-central machine ls)", name)
+}
+
+func remoteBin(m Machine) string {
+	if m.Bin != "" {
+		return m.Bin
+	}
+	if b := os.Getenv("AGENTPROXY_REMOTE_BIN"); b != "" {
+		return b
+	}
+	return "fleet-central"
+}
+
+// errExit is an error that carries a process exit code. An empty message
+// means the output was already written.
+type errExit struct {
+	Code int
+	Msg  string
+}
+
+func (e errExit) Error() string { return e.Msg }
+
+// ---------- ssh ----------
+
+// runSSH runs `ssh TARGET args...` with BatchMode. With tty it uses -t and the
+// caller's terminal (stdin/stdout/stderr are inherited and nothing is
+// returned). Otherwise stdin is the given bytes and stdout/stderr are
+// returned. code is the exit code of ssh (255 = ssh itself failed); err is set
+// only when ssh could not be started. Tests replace it.
+var runSSH = func(target string, tty bool, stdin []byte, args ...string) ([]byte, []byte, int, error) {
+	a := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}
+	if tty {
+		a = append(a, "-t")
+	}
+	a = append(a, target)
+	a = append(a, args...)
+	cmd := exec.Command("ssh", a...)
+	var so, se bytes.Buffer
+	if tty {
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	} else {
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		cmd.Stdout, cmd.Stderr = &so, &se
+	}
+	err := cmd.Run()
+	if err == nil {
+		return so.Bytes(), se.Bytes(), 0, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return so.Bytes(), se.Bytes(), ee.ExitCode(), nil
+	}
+	return nil, nil, -1, err
+}
+
+// execRequest is the JSON on stdin of __exec.
+type execRequest struct {
+	Argv []string          `json:"argv"`
+	Env  map[string]string `json:"env,omitempty"`
+	// Stdin is base64 data that becomes the command's stdin (for __write-profiles).
+	Stdin string `json:"stdin_b64,omitempty"`
+}
+
+func missingBinary(code int, stderr []byte) bool {
+	s := string(stderr)
+	return code == 127 ||
+		strings.Contains(s, "is not recognized as an internal or external command") ||
+		strings.Contains(s, "command not found")
+}
+
+// missingBinErr: fleet-central is not installed (or not on PATH) on a machine.
+type missingBinErr struct{ Machine string }
+
+func (e *missingBinErr) Error() string {
+	return fmt.Sprintf("fleet-central not found on %s: run fleet-central sync --on %s", e.Machine, e.Machine)
+}
+
+// sshExec runs argv on machine m through __exec. The returned error is for a
+// transport failure (ssh failed, binary missing); a command that ran and
+// failed gives its exit code.
+func sshExec(m Machine, argv []string, stdin []byte) (stdout, stderr []byte, code int, err error) {
+	if !sshTargetRe.MatchString(m.SSH) {
+		return nil, nil, 0, fmt.Errorf("machine %s: bad ssh target %q", m.Name, m.SSH)
+	}
+	req := execRequest{Argv: argv, Env: m.Env}
+	if stdin != nil {
+		req.Stdin = base64.StdEncoding.EncodeToString(stdin)
+	}
+	b, _ := json.Marshal(req)
+	return sshRun(m, b, remoteBin(m), "__exec")
+}
+
+// sshRun runs a remote command and maps transport failures to errors.
+func sshRun(m Machine, stdin []byte, args ...string) (stdout, stderr []byte, code int, err error) {
+	stdout, stderr, code, err = runSSH(m.SSH, false, stdin, args...)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("ssh %s: %w", m.Name, err)
+	}
+	if code == 255 {
+		return stdout, stderr, code, fmt.Errorf("ssh %s: %s", m.Name, firstLine(stderr, "connection failed"))
+	}
+	if code != 0 && missingBinary(code, stderr) {
+		return stdout, stderr, code, &missingBinErr{Machine: m.Name}
+	}
+	return stdout, stderr, code, nil
+}
+
+func firstLine(b []byte, def string) string {
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return def
+	}
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
+// ---------- --on ----------
+
+// extractOn removes --on NAME (also -on NAME and --on=NAME) from args. It
+// stops at "--", so a command line after it is never touched.
+func extractOn(args []string) (host string, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		name := strings.TrimLeft(a, "-")
+		if strings.HasPrefix(a, "-") && (name == "on" || strings.HasPrefix(name, "on=")) && len(a)-len(name) <= 2 {
+			if v, ok := strings.CutPrefix(name, "on="); ok {
+				host = v
+			} else if i+1 < len(args) {
+				i++
+				host = args[i]
+			} else {
+				return "", nil, errors.New("--on needs a machine name")
+			}
+			if host == "" {
+				return "", nil, errors.New("--on needs a machine name")
+			}
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return host, rest, nil
+}
+
+func firstPositional(args []string) string {
+	for _, a := range args {
+		if a == "--" {
+			return ""
+		}
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return ""
+}
+
+// onAllowed says if `fleet-central <cmd> <args>` may run with --on.
+func onAllowed(cmd string, args []string) bool {
+	switch cmd {
+	case "spawn", "ls", "list", "send", "text", "wait", "kill", "rm", "open", "version", "--version":
+		return true
+	case "profile":
+		return firstPositional(args) == "ls"
+	case "account":
+		p := firstPositional(args)
+		return p == "ls" || p == "pick"
+	}
+	return false
+}
+
+var attachTargetRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// runOn runs a command on a machine and passes stdout, stderr and the exit
+// code through.
+func runOn(host, cmd string, args []string) error {
+	m, err := findMachine(host)
+	if err != nil {
+		return err
+	}
+	if cmd == "attach" {
+		return attachOn(m, args)
+	}
+	if !onAllowed(cmd, args) {
+		return fmt.Errorf("--on does not work with %q (it works with: spawn ls send text wait kill rm open profile ls account ls|pick version attach)", strings.TrimSpace(cmd+" "+firstPositional(args)))
+	}
+	so, se, code, err := sshExec(m, append([]string{cmd}, args...), nil)
+	if err != nil {
+		return err
+	}
+	outW.Write(so)
+	errW.Write(se)
+	if code != 0 {
+		return errExit{Code: code}
+	}
+	return nil
+}
+
+// attachArgvOn is the ssh remote command for `attach --on`. Names are
+// [a-z0-9_-] and IDs are hex, so they are safe to pass as words.
+func attachArgvOn(m Machine, args []string) ([]string, error) {
+	passive := false
+	var target string
+	for _, a := range args {
+		switch {
+		case a == "--passive" || a == "-passive":
+			passive = true
+		case strings.HasPrefix(a, "-"):
+			return nil, fmt.Errorf("attach --on: unsupported flag %s", a)
+		case target != "":
+			return nil, errors.New("usage: fleet-central attach --on MACHINE NAME|ID")
+		default:
+			target = a
+		}
+	}
+	if !attachTargetRe.MatchString(target) {
+		return nil, errors.New("usage: fleet-central attach --on MACHINE NAME|ID")
+	}
+	argv := []string{remoteBin(m), "attach"}
+	if passive {
+		argv = append(argv, "--passive")
+	}
+	return append(argv, target), nil
+}
+
+func attachOn(m Machine, args []string) error {
+	if !sshTargetRe.MatchString(m.SSH) {
+		return fmt.Errorf("machine %s: bad ssh target %q", m.Name, m.SSH)
+	}
+	argv, err := attachArgvOn(m, args)
+	if err != nil {
+		return err
+	}
+	_, _, code, err := runSSH(m.SSH, true, nil, argv...)
+	if err != nil {
+		return fmt.Errorf("ssh %s: %w", m.Name, err)
+	}
+	if code != 0 {
+		return errExit{Code: code}
+	}
+	return nil
+}
+
+// ---------- __exec and __write-profiles (hidden) ----------
+
+// stdinR is the stdin of the running command. __exec replaces it with the
+// request's stdin_b64.
+var stdinR io.Reader = os.Stdin
+
+func parseExecRequest(b []byte) (execRequest, error) {
+	var req execRequest
+	if err := json.Unmarshal(b, &req); err != nil {
+		return req, fmt.Errorf("__exec: bad request: %w", err)
+	}
+	if len(req.Argv) == 0 || req.Argv[0] == "" {
+		return req, errors.New("__exec: empty argv")
+	}
+	if strings.HasPrefix(req.Argv[0], "__exec") {
+		return req, errors.New("__exec: cannot run __exec")
+	}
+	return req, nil
+}
+
+// execDispatch runs the argv of __exec. A variable (set in init, because
+// dispatch reaches cmdExec) so tests can record the argv.
+var execDispatch func(cmd string, args []string) error
+
+func init() { execDispatch = dispatch }
+
+// cmdExec runs the argv of a request read from r in this process.
+func cmdExec(r io.Reader) error {
+	b, err := io.ReadAll(io.LimitReader(r, 8<<20))
+	if err != nil {
+		return err
+	}
+	req, err := parseExecRequest(b)
+	if err != nil {
+		return err
+	}
+	for k, v := range req.Env {
+		if k == "" || strings.Contains(k, "=") {
+			return fmt.Errorf("__exec: bad env name %q", k)
+		}
+		os.Setenv(k, v)
+	}
+	if req.Stdin != "" {
+		data, err := base64.StdEncoding.DecodeString(req.Stdin)
+		if err != nil {
+			return fmt.Errorf("__exec: stdin_b64: %w", err)
+		}
+		stdinR = bytes.NewReader(data)
+	} else {
+		stdinR = bytes.NewReader(nil)
+	}
+	return execDispatch(req.Argv[0], req.Argv[1:])
+}
+
+// cmdWriteProfiles stores profiles.json from stdin (mode 0600). It checks the
+// file first, so a bad copy never replaces a good file.
+func cmdWriteProfiles() error {
+	b, err := io.ReadAll(io.LimitReader(stdinR, 1<<20))
+	if err != nil {
+		return err
+	}
+	if _, err := parseProfiles(b); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(homeDir(), 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(profilesPath(), b, 0o600)
+}
+
+// ---------- machine command ----------
+
+func cmdMachine(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: fleet-central machine add NAME [--ssh TARGET] [--os darwin|linux|windows] | machine ls [--json] | machine rm NAME")
+	}
+	sub := args[0]
+	switch sub {
+	case "add":
+		return machineAdd(args[1:])
+	case "ls", "list":
+		return machineLs(args[1:])
+	case "rm":
+		if len(args) != 2 {
+			return errors.New("usage: fleet-central machine rm NAME")
+		}
+		ms, err := loadMachines()
+		if err != nil {
+			return err
+		}
+		var keep []Machine
+		found := false
+		for _, m := range ms {
+			if m.Name == args[1] {
+				found = true
+				continue
+			}
+			keep = append(keep, m)
+		}
+		if !found {
+			return fmt.Errorf("no machine %q", args[1])
+		}
+		return saveMachines(keep)
+	}
+	return fmt.Errorf("unknown machine command %q (use add, ls or rm)", sub)
+}
+
+func validOS(s string) bool { return s == "darwin" || s == "linux" || s == "windows" }
+
+func machineAdd(args []string) error {
+	fl, pos := splitFlags(args, nil)
+	fs := flag.NewFlagSet("machine add", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	target := fs.String("ssh", "", "ssh target (default: NAME)")
+	osName := fs.String("os", "", "darwin|linux|windows (default: detect)")
+	bin := fs.String("bin", "", "path of fleet-central on the machine (default: fleet-central on PATH)")
+	var env multiFlag
+	fs.Var(&env, "env", "KEY=VALUE set in remote commands (repeatable)")
+	if err := fs.Parse(fl); err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: fleet-central machine add NAME [--ssh TARGET] [--os darwin|linux|windows]")
+	}
+	m := Machine{Name: pos[0], SSH: *target, OS: *osName, Bin: *bin, Env: env.m()}
+	if !machineNameRe.MatchString(m.Name) {
+		return fmt.Errorf("invalid machine name %q: use letters, digits, - _ .", m.Name)
+	}
+	if m.SSH == "" {
+		m.SSH = m.Name
+	}
+	if !sshTargetRe.MatchString(m.SSH) {
+		return fmt.Errorf("invalid ssh target %q", m.SSH)
+	}
+	if m.OS != "" && !validOS(m.OS) {
+		return fmt.Errorf("invalid --os %q: use darwin, linux or windows", m.OS)
+	}
+	if m.OS == "" {
+		v, err := detectRemote(m)
+		if err != nil {
+			return fmt.Errorf("cannot detect the OS of %s (%v): pass --os darwin|linux|windows", m.Name, err)
+		}
+		m.OS = v.OS
+	}
+	ms, err := loadMachines()
+	if err != nil {
+		return err
+	}
+	replaced := false
+	for i := range ms {
+		if ms[i].Name == m.Name {
+			ms[i], replaced = m, true
+		}
+	}
+	if !replaced {
+		ms = append(ms, m)
+	}
+	if err := saveMachines(ms); err != nil {
+		return err
+	}
+	fmt.Fprintf(outW, "machine %s: ssh %s, os %s\n", m.Name, m.SSH, m.OS)
+	return nil
+}
+
+func machineLs(args []string) error {
+	fl, _ := splitFlags(args, map[string]bool{"json": true})
+	fs := flag.NewFlagSet("machine ls", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "JSON output")
+	if err := fs.Parse(fl); err != nil {
+		return err
+	}
+	ms, err := loadMachines()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if ms == nil {
+			ms = []Machine{}
+		}
+		return printJSON(ms)
+	}
+	tw := tabwriter.NewWriter(outW, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSSH\tOS\tBIN")
+	for _, m := range ms {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.Name, m.SSH, m.OS, remoteBin(m))
+	}
+	return tw.Flush()
+}
+
+// RemoteVersion is the output of `version --json`.
+type RemoteVersion struct {
+	Version string `json:"version"`
+	OS      string `json:"os"`
+	Arch    string `json:"arch"`
+}
+
+// detectRemote runs `fleet-central version --json` on a machine, directly
+// (not through __exec, so it also works with an older binary).
+func detectRemote(m Machine) (RemoteVersion, error) {
+	if !sshTargetRe.MatchString(m.SSH) {
+		return RemoteVersion{}, fmt.Errorf("bad ssh target %q", m.SSH)
+	}
+	so, se, code, err := sshRun(m, nil, remoteBin(m), "version", "--json")
+	if err != nil {
+		return RemoteVersion{}, err
+	}
+	if code != 0 {
+		return RemoteVersion{}, fmt.Errorf("exit %d: %s", code, firstLine(se, "no output"))
+	}
+	var v RemoteVersion
+	if json.Unmarshal(bytes.TrimSpace(so), &v) != nil || v.Version == "" {
+		// an older build prints the bare version and no OS
+		v = RemoteVersion{Version: strings.TrimSpace(string(so))}
+		if v.Version == "" {
+			return v, errors.New("empty version output")
+		}
+		if m.OS == "" {
+			return v, errors.New("the remote build has no `version --json`")
+		}
+		v.OS = m.OS
+	}
+	return v, nil
+}
