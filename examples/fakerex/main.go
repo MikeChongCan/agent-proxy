@@ -25,7 +25,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/MikeChongCan/agent-proxy/internal/ws"
+	"github.com/MikeChongCan/fleet-central/internal/ws"
 )
 
 func main() {

@@ -29,8 +29,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/MikeChongCan/agent-proxy/internal/pty"
-	"github.com/MikeChongCan/agent-proxy/internal/ws"
+	"github.com/MikeChongCan/fleet-central/internal/pty"
+	"github.com/MikeChongCan/fleet-central/internal/ws"
 )
 
 // version is set at release time with -ldflags "-X main.version=v1.2.3".

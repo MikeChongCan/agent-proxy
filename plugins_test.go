@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MikeChongCan/agent-proxy/internal/ws"
+	"github.com/MikeChongCan/fleet-central/internal/ws"
 )
 
 // ---------- fake child process ----------

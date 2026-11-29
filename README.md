@@ -29,12 +29,12 @@ session as an equal client and can type into it:
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MikeChongCan/agent-proxy/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.sh | sh
 agent-proxy serve --daemon --mirror hc,rex   # or: agent-proxy serve (foreground, logs to stderr)
 ```
 
 The script gets the right binary for macOS or Linux (arm64, amd64) from
-[GitHub Releases](https://github.com/MikeChongCan/agent-proxy/releases), checks its
+[GitHub Releases](https://github.com/MikeChongCan/fleet-central/releases), checks its
 SHA-256 and puts it in `~/.local/bin`. Set `AGENTPROXY_INSTALL_DIR` for another folder or
 `AGENTPROXY_VERSION=v0.2.0` for a fixed version. herdr's resume command needs
 `agent-proxy` on your `PATH`.
@@ -42,7 +42,7 @@ SHA-256 and puts it in `~/.local/bin`. Set `AGENTPROXY_INSTALL_DIR` for another 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/MikeChongCan/agent-proxy/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.ps1 | iex
 agent-proxy serve --daemon --mirror hc
 ```
 
@@ -51,7 +51,7 @@ See [Windows](#windows) for details.
 From source (Go 1.22+):
 
 ```sh
-git clone https://github.com/MikeChongCan/agent-proxy && cd agent-proxy
+git clone https://github.com/MikeChongCan/fleet-central && cd agent-proxy
 go build -o ~/.local/bin/agent-proxy .
 ```
 

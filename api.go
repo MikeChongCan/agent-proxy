@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/MikeChongCan/agent-proxy/internal/ws"
+	"github.com/MikeChongCan/fleet-central/internal/ws"
 )
 
 // Cmd is the single command vocabulary shared by the HTTP RPC endpoint and the

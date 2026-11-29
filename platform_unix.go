@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/MikeChongCan/agent-proxy/internal/pty"
+	"github.com/MikeChongCan/fleet-central/internal/pty"
 )
 
 // ptyProc is a child process on a PTY. Read/Write/Close act on the master.

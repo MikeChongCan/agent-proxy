@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/MikeChongCan/agent-proxy/internal/ws"
+	"github.com/MikeChongCan/fleet-central/internal/ws"
 )
 
 // Rex uplink: agent-proxy dials OUT to Rex over WebSocket and multiplexes every

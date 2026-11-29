@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/MikeChongCan/agent-proxy/internal/pty"
+	"github.com/MikeChongCan/fleet-central/internal/pty"
 )
 
 // ptyProc is a child process on a ConPTY.

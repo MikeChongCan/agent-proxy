@@ -1,3 +1,3 @@
-module github.com/MikeChongCan/agent-proxy
+module github.com/MikeChongCan/fleet-central
 
 go 1.22

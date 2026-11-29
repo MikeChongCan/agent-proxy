@@ -1,12 +1,12 @@
 #!/bin/sh
 # Install agent-proxy from GitHub Releases.
-#   curl -fsSL https://raw.githubusercontent.com/MikeChongCan/agent-proxy/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.sh | sh
 # Options (environment):
 #   AGENTPROXY_VERSION=v0.2.0          a release tag (default: latest)
 #   AGENTPROXY_INSTALL_DIR=/usr/local/bin   target folder (default: ~/.local/bin)
 set -eu
 
-REPO="MikeChongCan/agent-proxy"
+REPO="MikeChongCan/fleet-central"
 VERSION="${AGENTPROXY_VERSION:-latest}"
 DIR="${AGENTPROXY_INSTALL_DIR:-$HOME/.local/bin}"
 

@@ -1,5 +1,5 @@
 # Install agent-proxy on Windows from GitHub Releases.
-#   irm https://raw.githubusercontent.com/MikeChongCan/agent-proxy/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.ps1 | iex
 # Options (environment):
 #   $env:AGENTPROXY_VERSION = "v0.2.0"        a release tag (default: latest)
 #   $env:AGENTPROXY_INSTALL_DIR = "C:\tools"  target folder (default: $env:LOCALAPPDATA\Programs\agent-proxy)
@@ -10,7 +10,7 @@
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $repo = 'MikeChongCan/agent-proxy'
+    $repo = 'MikeChongCan/fleet-central'
     $version = if ($env:AGENTPROXY_VERSION) { $env:AGENTPROXY_VERSION } else { 'latest' }
     $dir = if ($env:AGENTPROXY_INSTALL_DIR) { $env:AGENTPROXY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\agent-proxy' }
 
