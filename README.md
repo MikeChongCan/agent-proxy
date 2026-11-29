@@ -118,9 +118,15 @@ the file with the same name replaces the built-in one.
 - `cmd` is the full argv. Permission flags are never added for you.
 - `env_files`: the daemon reads each file when it spawns, trims it, and gives the value only to
   the child environment. The value is never in argv, logs, `ls`, `profile show` or API output.
-  A missing or empty file fails the spawn with an error that names the file.
-- `unset` removes variables from the child. `config_dir` sets `CLAUDE_CONFIG_DIR`. `mirror` is the
-  default `--mirror`.
+  A missing or empty file fails the spawn with an error that names the file. The path must be
+  absolute or start with `~` (a relative path would differ between the CLI and the daemon).
+- `unset` removes variables from the child. It applies to the final environment: the inherited
+  one, the profile `env`, the `env_files` and `--env`. `config_dir` sets `CLAUDE_CONFIG_DIR`.
+  `--account main` always removes `CLAUDE_CONFIG_DIR`, and a numbered account always sets it. On
+  Windows, names are compared without case. `mirror` is the default `--mirror`.
+- A daemon from before profiles ignores `--profile` and `--account`: the CLI checks `/v1/health`
+  (`features`) and refuses with a "daemon too old, restart it" error. It never restarts the
+  daemon, because that would kill its sessions.
 
 ```sh
 fleet-central profile ls [--json]
@@ -167,8 +173,13 @@ real argv as JSON on stdin, so no shell quoting is needed (Windows `cmd.exe` wor
 exit code, stdout and stderr pass through. If the remote has no `fleet-central`, the error says to
 run `fleet-central sync --on NAME`.
 
-For tests and special installs, a machine can have `"bin"` (the path of the remote binary, no
-spaces; or set `AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
+`--on` is read only among the flags of fleet-central: for `spawn` only before the command (the
+command and its arguments, or everything after `--`, belong to the child) and for `send` only
+before the text.
+
+For tests and special installs, a machine can have `"bin"` (the path of the remote binary: letters,
+digits and `_ . / \ : + @ ~ -` only, no spaces, quotes or shell characters, no leading `-`; or set
+`AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
 command, for example `AGENTPROXY_HOME` and `AGENTPROXY_LISTEN` for a separate remote daemon).
 `machine add NAME --bin PATH --env K=V` writes them. `attach --on` ignores `env`.
 
@@ -190,7 +201,11 @@ fleet-central sync [--on NAME] [--profiles]
 ```
 
 Makes each machine run this release. On a mismatch it runs the release installer on the remote at
-this exact version (`sh -c 'curl ... | AGENTPROXY_VERSION=v... sh'`, or PowerShell on Windows).
+this exact version: Unix downloads `install.sh` to a temp file and runs it (a failed download is an
+error); Windows runs `powershell -EncodedCommand`. With a machine `bin`, the installer gets that
+folder (`AGENTPROXY_INSTALL_DIR`). A new binary on disk does not change the running daemon:
+`version --json` shows `"daemon"`, and sync reports `ok vX (daemon vY: restart needed)` as drift
+(exit 1). It never kills sessions; restart the daemon yourself when they are done.
 A local `-dev` build is refused. `--profiles` also copies `profiles.json` (mode 0600) and lists
 the `env_files` that are missing on the remote. It never copies the key files.
 
@@ -200,8 +215,10 @@ the `env_files` that are missing on the remote. It never copies the key files.
 fleet-central carry rev [--lines 400] [--profile P] [--account A] [--name NEW] [--kill-old]
 ```
 
-Writes the plain-text tail of `rev` to `~/.agentproxy/carry/<new-name>.md` (mode 0600), starts a new
-session with the same profile or command (and account), waits until it is idle (60 s), then sends
+Checks the name, profile and account first. Then it writes the plain-text tail of `rev` to a new
+file `~/.agentproxy/carry/<new-name>.md` (absolute path, created exclusively with mode 0600; if the
+name is taken it uses `<new-name>-2.md` and so on), starts a new session with the same profile or
+command (the account is kept only if the profile is the same), waits until it is idle (60 s), then sends
 one line: `Read <file>. It is the end of my previous session "rev". Continue that work from there.`
 `--kill-old` kills `rev` after the send. The new session's name and ID are printed.
 

@@ -61,7 +61,14 @@ File: `~/.agentproxy/profiles.json` (optional). Built-in profiles exist even wit
 - The API gets `SpawnOpts.Profile`. The daemon resolves it from **its own** profiles file, so an API
   caller can only pick a configured profile. It can never name a file to read. The resolved session
   records `profile` in `SessionInfo` (shown in `ls`).
+- `env_files` paths are absolute or start with `~` (`~\` on Windows); a relative path is an error.
+- `unset` and the account decision apply to the final child env (after profile env, env_files and
+  `--env`). Windows compares env names without case.
 - An invalid profiles file is an error for `profile *` and `spawn --profile`. Other commands ignore it.
+- `/v1/health` returns `{"ok","version","features":["profiles","account","unset"]}`. The CLI checks
+  `features` before a spawn that uses profile, account or unset, and refuses on an older daemon
+  ("the running daemon (vX) is too old for ...: restart it when its sessions are done"). It never
+  restarts the daemon.
 
 ## 2. `account`: Claude account quota (port of `cc-lb`)
 
@@ -85,6 +92,9 @@ Usage:
   - No `five_hour` but a `seven_day` → paced: day N (from `resets_at - 7d`) has a budget of
     `min(100, N*20)`, and remaining = budget − used.
   - Otherwise remaining = `100 − five_hour.utilization`.
+  - A window with a null or missing `utilization`, or a paced week without a valid `resets_at`, is
+    `unknown`: not usable, and the note says why.
+  - The usage request does not follow redirects (a 3xx is a failed probe).
 - The token is used only in that request. It is never printed or logged.
 
 Commands:
@@ -108,6 +118,12 @@ Commands:
 - `machine rm NAME`.
 
 Remote calls:
+- `--on` is a flag of fleet-central only: for `run`/`spawn` before the child command, for `send`
+  before the text; never after `--`.
+- A machine `bin` (and `AGENTPROXY_REMOTE_BIN`) must match a strict safe-path grammar (no spaces,
+  quotes or shell characters, no leading `-`). It is checked in `machine add` and before every ssh use.
+- The remote CLI is "missing" only when the remote shell says that the binary itself is not found.
+  Other failures pass through.
 - `--on NAME` runs a command on that machine: `ssh -o BatchMode=yes -o ConnectTimeout=10 TARGET
   fleet-central __exec`.
 - The real argv goes as JSON on **stdin** (`{"argv":[...]}`). No shell quoting is needed, which matters
@@ -134,20 +150,29 @@ Remote calls:
 - `sync [--check] [--on NAME] [--profiles]`: makes each machine (or one) run **this** release version.
 - It reads the remote `fleet-central version --json`. On a version mismatch (and without `--check`), it
   runs the release installer on the remote at this exact version:
-  - Unix: `sh -c 'curl -fsSL <raw>/install.sh | AGENTPROXY_VERSION=<v> sh'`.
-  - Windows: `powershell -NoProfile -Command "$env:AGENTPROXY_VERSION='<v>'; irm <raw>/install.ps1 | iex"`.
+  - Unix: `sh -c 'set -e; t=$(mktemp); ...; curl -fsSL <raw>/install.sh -o "$t"; AGENTPROXY_VERSION=<v> sh "$t"'`.
+    A failed download is an error.
+  - Windows: `powershell -NoProfile -EncodedCommand <base64 UTF-16LE>`; the script sets
+    `$env:AGENTPROXY_VERSION` and runs `irm <raw>/install.ps1 | iex`. Nothing is quoted for cmd.exe.
+  - With a machine `bin`, both set `AGENTPROXY_INSTALL_DIR` to its folder.
+  - A running Windows exe is renamed to `<name>.old` before the copy.
+  - A release before the rename has `agent-proxy_*` archives: the installers fall back to them.
 - It refuses a local `-dev` build with: "sync needs a release build (fleet-central version shows v…)".
 - `--profiles` also copies `~/.agentproxy/profiles.json` over ssh stdin (`__write-profiles`, mode 0600).
   It never copies the files named in `env_files`. The report lists any that are missing on the remote.
 - `--check` changes nothing. It prints one line per machine (`ok vX`, `drift vY`, `unreachable …`) and
   exits 1 on any drift or unreachable machine.
+- `version --json` also has `"daemon"`: the version of the running daemon, or `""`. A daemon that is
+  older than the binary is drift: `ok vX (daemon vY: restart needed)`, exit 1. sync never restarts it.
 
 ## 6. `carry`
 
 - `carry NAME [--lines 400] [--profile P] [--account A] [--name NEW] [--kill-old]`.
 - Steps:
   1. Take the plain-text tail of NAME (as `text --lines`).
-  2. Write it to `~/.agentproxy/carry/<new-name>.md`, mode 0600.
+  2. Check the name, the profile and the account first. Then write it to
+     `~/.agentproxy/carry/<new-name>.md` (absolute, created exclusively, mode 0600; a name clash
+     gives `<new-name>-2.md`) and send that path.
   3. Spawn a new session: the same profile or cmd as NAME, unless `--profile` or `--account` changes it.
   4. Wait until it is `idle` (max 60 s).
   5. Send one line, submitted: `Read <file>. It is the end of my previous session "<NAME>". Continue
