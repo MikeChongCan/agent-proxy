@@ -34,7 +34,8 @@ var (
 	goos      = runtime.GOOS
 	nowFn     = time.Now
 	usageURL  = "https://api.anthropic.com/api/oauth/usage"
-	usageHTTP = &http.Client{Timeout: 8 * time.Second}
+	// no redirects: the Bearer token must never go to another URL; a 3xx is a failed probe
+	usageHTTP = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	// userHome is the home folder that holds ~/.claude and ~/.claude-account<N>.
 	userHome = func() string { h, _ := os.UserHomeDir(); return h }
 	// runSecurity runs the macOS `security` tool: stdout and exit code.
