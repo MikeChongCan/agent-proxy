@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -102,6 +103,24 @@ func parseProfiles(b []byte) (map[string]Profile, error) {
 	return f.Profiles, nil
 }
 
+// hostIsAbs says if an expanded path is absolute on the host that reads it.
+// The profiles file may name a path of another OS (it is copied between
+// machines): such a path, and on Windows a rooted path without a drive
+// (\keys\token, which depends on the current drive), must fail here, not
+// resolve to something else.
+func hostIsAbs(p string) bool {
+	if goos == runtime.GOOS {
+		return filepath.IsAbs(p)
+	}
+	if goos == "windows" { // checked from another OS (tests)
+		if len(p) >= 3 && (p[1] == ':') && (p[2] == '\\' || p[2] == '/') && (p[0]|0x20) >= 'a' && (p[0]|0x20) <= 'z' {
+			return true
+		}
+		return len(p) > 2 && (strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//"))
+	}
+	return strings.HasPrefix(p, "/")
+}
+
 var winDrivePathRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
 // absOrHomePath says if an env_files path is absolute or starts with ~. Both
@@ -154,6 +173,9 @@ func resolveProfile(name string) (Profile, error) {
 // The errors name the file, never the value.
 func readEnvFile(profile, envName, path string) (string, error) {
 	p := expandHome(path)
+	if !hostIsAbs(p) {
+		return "", fmt.Errorf("profile %q: env_files %s: %s is not an absolute path on this host", profile, envName, p)
+	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		var pe *os.PathError
@@ -237,13 +259,20 @@ type EnvFileView struct {
 	Name   string `json:"name"`
 	Path   string `json:"path"`
 	Exists bool   `json:"exists"`
+	Error  string `json:"error,omitempty"` // the path cannot be used on this host
 }
 
 func profileView(name, source string, p Profile) ProfileView {
 	v := ProfileView{Name: name, Source: source, Cmd: p.Cmd, Env: p.Env, Unset: p.Unset, ConfigDir: p.ConfigDir, Mirror: p.Mirror}
 	for _, k := range sortedKeys(p.EnvFiles) {
-		_, err := os.Stat(expandHome(p.EnvFiles[k]))
-		v.EnvFiles = append(v.EnvFiles, EnvFileView{Name: k, Path: p.EnvFiles[k], Exists: err == nil})
+		ev := EnvFileView{Name: k, Path: p.EnvFiles[k]}
+		if ep := expandHome(p.EnvFiles[k]); !hostIsAbs(ep) {
+			ev.Error = "not an absolute path on this host"
+		} else {
+			_, err := os.Stat(ep)
+			ev.Exists = err == nil
+		}
+		v.EnvFiles = append(v.EnvFiles, ev)
 	}
 	return v
 }
