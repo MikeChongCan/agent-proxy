@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf16"
 )
 
 // rawBase is where the installers are fetched from, pinned to the release tag.
@@ -27,18 +29,60 @@ func isDevBuild(v string) bool {
 }
 
 // installCmd is the remote command line that runs the release installer at an
-// exact version. The version is checked first: it is put in a shell line.
-func installCmd(osName, v string) (string, error) {
+// exact version. dir ("" = the installer's default) is the install folder: it
+// is the folder of the machine's bin override, so the installer and the later
+// probe use the same binary. The version and the folder are checked first:
+// they are put in a command line.
+//
+// Unix: the installer is downloaded to a temp file under `set -e`, so a failed
+// download is an error (`curl | sh` would hide it). The line is one word in
+// single quotes, so any login shell passes it on as it is.
+//
+// Windows: powershell -EncodedCommand (UTF-16LE base64), so nothing in the
+// script is touched by cmd.exe or by a PowerShell default shell ($env, quotes).
+func installCmd(osName, v, dir string) (string, error) {
 	if !versionRe.MatchString(v) {
 		return "", fmt.Errorf("bad version %q", v)
 	}
+	if dir != "" && !safePathRe.MatchString(dir) {
+		return "", fmt.Errorf("bad install folder %q", dir)
+	}
 	switch osName {
 	case "windows":
-		return fmt.Sprintf(`powershell -NoProfile -Command "$env:AGENTPROXY_VERSION='%s'; irm %s/%s/install.ps1 | iex"`, v, rawBase, v), nil
+		// A failure is written as plain text to stderr and exits 1: PowerShell
+		// would wrap an uncaught error in CLIXML, and the report shows stderr.
+		script := "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; try { $env:AGENTPROXY_VERSION='" + v + "'; "
+		if dir != "" {
+			script += "$env:AGENTPROXY_INSTALL_DIR='" + dir + "'; "
+		}
+		script += "irm " + rawBase + "/" + v + "/install.ps1 | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+		u16 := utf16.Encode([]rune(script))
+		b := make([]byte, 0, len(u16)*2)
+		for _, c := range u16 {
+			b = append(b, byte(c), byte(c>>8))
+		}
+		return "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand " + base64.StdEncoding.EncodeToString(b), nil
 	case "darwin", "linux":
-		return fmt.Sprintf(`sh -c 'curl -fsSL %s/%s/install.sh | AGENTPROXY_VERSION=%s sh'`, rawBase, v, v), nil
+		env := "AGENTPROXY_VERSION=" + v
+		if dir != "" {
+			env += " AGENTPROXY_INSTALL_DIR=" + dir
+		}
+		return fmt.Sprintf(`sh -c 'set -e; t=$(mktemp); trap "rm -f \"$t\"" EXIT; curl -fsSL %s/%s/install.sh -o "$t"; %s sh "$t"'`, rawBase, v, env), nil
 	}
 	return "", fmt.Errorf("unknown os %q: set it with: fleet-central machine add NAME --os darwin|linux|windows", osName)
+}
+
+// binDir is the folder of a remote binary path (either slash), or "" when the
+// path is a bare command name.
+func binDir(bin string) string {
+	i := strings.LastIndexAny(bin, `/\`)
+	if i < 0 {
+		return ""
+	}
+	if i == 0 {
+		return bin[:1]
+	}
+	return bin[:i]
 }
 
 // staleDaemon is the drift note for a running daemon that is not this
@@ -152,7 +196,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 		if osName == "" {
 			osName = v.OS
 		}
-		cmdline, err := installCmd(osName, version)
+		cmdline, err := installCmd(osName, version, binDir(m.binOverride()))
 		if err != nil {
 			r.say("failed %v", err)
 			r.Bad = true
@@ -161,7 +205,7 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 		// runSSH, not sshRun: exit 127 here means curl or sh is missing, not our binary
 		_, se, code, err := runSSH(ctx, m.SSH, false, nil, cmdline)
 		if err == nil && code != 0 {
-			err = fmt.Errorf("installer exit %d: %s", code, firstLine(se, "no output"))
+			err = fmt.Errorf("installer exit %d: %s", code, tailText(se, "no output", 300))
 		}
 		if err != nil {
 			r.say("failed %v", err)
@@ -217,22 +261,34 @@ func syncProfiles(m Machine, r *SyncResult) error {
 		return fmt.Errorf("__write-profiles exit %d: %s", code, firstLine(se, "no output"))
 	}
 	r.say("profiles copied (%d)", len(ps))
+	// one `profile ls --json` for all profiles, only if one has env_files
+	need := false
+	for _, p := range ps {
+		need = need || len(p.EnvFiles) > 0
+	}
+	if !need {
+		return nil
+	}
+	so, se, code, err := sshExec(ctx, m, []string{"profile", "ls", "--json"}, nil)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("profile ls exit %d: %s", code, firstLine(se, "no output"))
+	}
+	var views []ProfileView
+	if err := json.Unmarshal(so, &views); err != nil {
+		return errors.New("profile ls: bad output")
+	}
+	remote := map[string]ProfileView{}
+	for _, v := range views {
+		remote[v.Name] = v
+	}
 	for _, name := range sortedKeys(ps) {
 		if len(ps[name].EnvFiles) == 0 {
 			continue
 		}
-		so, se, code, err := sshExec(ctx, m, []string{"profile", "show", name, "--json"}, nil)
-		if err != nil {
-			return err
-		}
-		if code != 0 {
-			return fmt.Errorf("profile show %s exit %d: %s", name, code, firstLine(se, "no output"))
-		}
-		var v ProfileView
-		if err := json.Unmarshal(so, &v); err != nil {
-			return fmt.Errorf("profile show %s: bad output", name)
-		}
-		for _, f := range v.EnvFiles {
+		for _, f := range remote[name].EnvFiles {
 			if !f.Exists {
 				r.say("missing key file %s (profile %s, env %s): copy it yourself", f.Path, name, f.Name)
 			}

@@ -80,31 +80,40 @@ func TestSyncCheckDriftExitsOne(t *testing.T) {
 }
 
 func TestInstallCmdPerOSCarriesExactVersion(t *testing.T) {
-	u, err := installCmd("linux", "v1.2.3")
+	u, err := installCmd("linux", "v1.2.3", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantU := `sh -c 'curl -fsSL ` + rawBase + `/v1.2.3/install.sh | AGENTPROXY_VERSION=v1.2.3 sh'`
-	if u != wantU {
-		t.Errorf("unix:\n got %s\nwant %s", u, wantU)
+	for _, want := range []string{"set -e;", "curl -fsSL " + rawBase + "/v1.2.3/install.sh -o", "AGENTPROXY_VERSION=v1.2.3 sh"} {
+		if !strings.Contains(u, want) {
+			t.Errorf("unix command lacks %q: %s", want, u)
+		}
 	}
-	if d, _ := installCmd("darwin", "v1.2.3"); d != u {
+	if strings.Contains(u, "| sh") || strings.Contains(u, "INSTALL_DIR") {
+		t.Errorf("unix: %s", u)
+	}
+	if d, _ := installCmd("darwin", "v1.2.3", ""); d != u {
 		t.Errorf("darwin differs: %s", d)
 	}
-	w, err := installCmd("windows", "v1.2.3")
+	w, err := installCmd("windows", "v1.2.3", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantW := `powershell -NoProfile -Command "$env:AGENTPROXY_VERSION='v1.2.3'; irm ` + rawBase + `/v1.2.3/install.ps1 | iex"`
-	if w != wantW {
-		t.Errorf("windows:\n got %s\nwant %s", w, wantW)
+	wantScript := "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; try { $env:AGENTPROXY_VERSION='v1.2.3'; irm " + rawBase + "/v1.2.3/install.ps1 | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+	if s := decodeEncodedCommand(t, w); s != wantScript {
+		t.Errorf("windows script:\n got %s\nwant %s", s, wantScript)
 	}
 	for _, bad := range []string{"", "latest", "v1;rm -rf /", "v1 2", "$(id)", "v1'x"} {
-		if _, err := installCmd("linux", bad); err == nil {
+		if _, err := installCmd("linux", bad, ""); err == nil {
 			t.Errorf("version %q must be refused", bad)
 		}
 	}
-	if _, err := installCmd("plan9", "v1.0.0"); err == nil {
+	for _, bad := range []string{"/opt/a b", "/opt/$(id)", "/opt/a;b", "-x", "/opt/'x'"} {
+		if _, err := installCmd("linux", "v1.0.0", bad); err == nil {
+			t.Errorf("folder %q must be refused", bad)
+		}
+	}
+	if _, err := installCmd("plan9", "v1.0.0", ""); err == nil {
 		t.Error("unknown os must fail")
 	}
 }
@@ -137,12 +146,12 @@ func TestSyncInstallsExactVersionPerOS(t *testing.T) {
 			got[c.target] = c.args[0]
 		}
 	}
-	wantMac, _ := installCmd("darwin", "v2.0.1")
-	wantWin, _ := installCmd("windows", "v2.0.1")
+	wantMac, _ := installCmd("darwin", "v2.0.1", "")
+	wantWin, _ := installCmd("windows", "v2.0.1", "")
 	if got["mac"] != wantMac || got["win"] != wantWin {
 		t.Errorf("installer commands: %v", got)
 	}
-	if !strings.Contains(got["mac"], "AGENTPROXY_VERSION=v2.0.1") || !strings.Contains(got["win"], "AGENTPROXY_VERSION='v2.0.1'") {
+	if !strings.Contains(got["mac"], "AGENTPROXY_VERSION=v2.0.1") || !strings.Contains(decodeEncodedCommand(t, got["win"]), "AGENTPROXY_VERSION='v2.0.1'") {
 		t.Errorf("exact version missing: %v", got)
 	}
 	// an installer that fails is reported and exits 1
@@ -187,10 +196,11 @@ func TestSyncProfilesCopiesFileNeverKeys(t *testing.T) {
 		case "__write-profiles":
 			return sshReply{}
 		case "profile":
-			if strings.Join(r.Argv, " ") != "profile show ds --json" {
+			// one call for all profiles, not one `profile show` per profile
+			if strings.Join(r.Argv, " ") != "profile ls --json" {
 				t.Errorf("unexpected remote command: %v", r.Argv)
 			}
-			return sshReply{out: `{"name":"ds","source":"file","cmd":["claude"],"env_files":[{"name":"ANTHROPIC_AUTH_TOKEN","path":"` + filepath.ToSlash(keyFile) + `","exists":false}]}`}
+			return sshReply{out: `[{"name":"claude","source":"built-in","cmd":["claude"]},{"name":"ds","source":"file","cmd":["claude"],"env_files":[{"name":"ANTHROPIC_AUTH_TOKEN","path":"` + filepath.ToSlash(keyFile) + `","exists":false}]}]`}
 		}
 		t.Errorf("unexpected call %v", c.args)
 		return sshReply{}

@@ -110,15 +110,25 @@ func findMachine(name string) (Machine, error) {
 	return Machine{}, fmt.Errorf("no machine %q (see: fleet-central machine ls)", name)
 }
 
-func remoteBin(m Machine) string {
+// binOverride is the remote binary path set by the machine or by
+// AGENTPROXY_REMOTE_BIN ("" = the default command on PATH).
+func (m Machine) binOverride() string {
 	if m.Bin != "" {
 		return m.Bin
 	}
-	if b := os.Getenv("AGENTPROXY_REMOTE_BIN"); b != "" {
+	return os.Getenv("AGENTPROXY_REMOTE_BIN")
+}
+
+func remoteBin(m Machine) string {
+	if b := m.binOverride(); b != "" {
 		return b
 	}
 	return "fleet-central"
 }
+
+// safePathRe is a word that is safe in a remote command line on any shell and
+// on cmd.exe: no whitespace, quotes or metacharacters, no leading dash.
+var safePathRe = regexp.MustCompile(`^[A-Za-z0-9_./\\:+@~][A-Za-z0-9_./\\:+@~-]*$`)
 
 // errExit is an error that carries a process exit code. An empty message
 // means the output was already written.
@@ -214,6 +224,18 @@ func sshRun(ctx context.Context, m Machine, stdin []byte, args ...string) (stdou
 		return stdout, stderr, code, &missingBinErr{Machine: m.Name}
 	}
 	return stdout, stderr, code, nil
+}
+
+// tailText is the trimmed text on one line, cut to its last n bytes.
+func tailText(b []byte, def string, n int) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(string(b))), " ")
+	if s == "" {
+		return def
+	}
+	if len(s) > n {
+		s = "..." + s[len(s)-n:]
+	}
+	return s
 }
 
 func firstLine(b []byte, def string) string {
