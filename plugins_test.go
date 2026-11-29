@@ -1157,13 +1157,16 @@ func TestOpenHCNameClash(t *testing.T) {
 	}
 }
 
+// testDir is an absolute directory on every OS ("/w" is not absolute on Windows).
+var testDir = func() string { d, _ := filepath.Abs(filepath.FromSlash("/w")); return d }()
+
 func TestOpenHCRunArgv(t *testing.T) {
 	m := newFakeManager(t)
-	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev", Cwd: "/w"})
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev", Cwd: testDir})
 	f := newFakeHosts(t)
 	openOne(t, m, s, "hc", false)
 	got := strings.Join(f.find("hc", "run"), " ")
-	want := "hc run --bg --rm --no-parent --outlive-parent --cwd /w --name rev --label agentproxy.session=" + s.ID +
+	want := "hc run --bg --rm --no-parent --outlive-parent --cwd " + testDir + " --name rev --label agentproxy.session=" + s.ID +
 		" -- /bin/ap attach --sock /tmp/ap.sock " + s.ID
 	if got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
@@ -1197,7 +1200,7 @@ const rexLive = `{"last_exit":null,"child":{"pid":5,"name":"login"}}`
 
 func newRexFake(t *testing.T) (*Manager, *Session, *fakeHosts) {
 	m := newFakeManager(t)
-	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev", Cwd: "/w"})
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev", Cwd: testDir})
 	f := newFakeHosts(t)
 	f.rexSessions = `{"sessions":[{"session_id":"session:9","label":"agentproxy"}]}`
 	return m, s, f
@@ -1278,7 +1281,7 @@ func TestOpenRexFullSessionIDAndCwd(t *testing.T) {
 	}
 	b := req.Layout.Block
 	if req.Label != "rev" || !req.Focus || b.Flavor != rexShellFlavor || b.Label != "agentproxy:"+s.ID ||
-		b.Options.Shell != "none" || b.Options.Cwd != "/w" ||
+		b.Options.Shell != "none" || b.Options.Cwd != testDir ||
 		strings.Join(b.Options.Command, " ") != "/bin/ap attach --sock /tmp/ap.sock "+s.ID {
 		t.Fatalf("request %s", c[len(c)-1])
 	}
@@ -1457,6 +1460,9 @@ func TestOpenHerdrCallerWithoutSocketDropsDaemonSocket(t *testing.T) {
 // S22 (round 2): ".." in a relative cwd follows symlinks like the OS does;
 // it is not cleaned away lexically.
 func TestSpawnRelativeCwdKeepsDotDotThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves .. lexically (filepath.Abs), like Win32; see TestAbsNoCleanWindows")
+	}
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real", "inner")
 	if err := os.MkdirAll(real, 0o755); err != nil {
