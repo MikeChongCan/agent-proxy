@@ -258,7 +258,13 @@ func probeDaemon(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("probe failed: %v", err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil { // cut off or stalled: what arrived may look complete but is not
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("no answer in %s", daemonProbeTimeout)
+		}
+		return "", fmt.Errorf("probe failed: reading the answer: %v", err)
+	}
 	var h daemonHealth
 	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &h) != nil || h.Version == "" {
 		return "", fmt.Errorf("bad health answer (HTTP %d)", resp.StatusCode)

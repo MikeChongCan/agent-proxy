@@ -704,10 +704,15 @@ type RemoteVersion struct {
 	DaemonError string `json:"daemon_error,omitempty"`
 }
 
-// detectRemote runs `fleet-central version --json` on a machine. A machine
-// with an env is probed through __exec, which sets that env first: the daemon
-// that spawns use is the one that must be probed. A machine without env is
-// called directly, so it also works with an older binary that has no __exec.
+// detectRemote reads the version of the binary on a machine and, for a machine
+// with an env, the state of the daemon behind that env.
+//
+// The binary is always called directly (plain `version --json`, or plain
+// `version` for a build that fails on the flag): an old binary has no __exec
+// and must still be seen, so that sync can update it. Only then, for a machine
+// with an env, the daemon is probed through __exec, which sets that env first:
+// the daemon that spawns use is the one that must be probed. A binary without
+// __exec leaves the daemon state unknown (DaemonError says so).
 func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 	if !sshTargetRe.MatchString(m.SSH) {
 		return RemoteVersion{}, fmt.Errorf("bad ssh target %q", m.SSH)
@@ -716,12 +721,10 @@ func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 	if err != nil {
 		return RemoteVersion{}, err
 	}
-	var so, se []byte
-	var code int
-	if len(m.Env) > 0 {
-		so, se, code, err = sshExec(ctx, m, []string{"version", "--json"}, nil)
-	} else {
-		so, se, code, err = sshRun(ctx, m, nil, bin, "version", "--json")
+	so, se, code, err := sshRun(ctx, m, nil, bin, "version", "--json")
+	if err == nil && code != 0 {
+		// a very old build may refuse the flag: ask for the plain text
+		so, se, code, err = sshRun(ctx, m, nil, bin, "version")
 	}
 	if err != nil {
 		return RemoteVersion{}, err
@@ -741,5 +744,30 @@ func detectRemote(ctx context.Context, m Machine) (RemoteVersion, error) {
 		}
 		v.OS = m.OS
 	}
+	if len(m.Env) > 0 {
+		probeDaemonThroughExec(ctx, m, &v)
+	}
 	return v, nil
+}
+
+// probeDaemonThroughExec sets the daemon fields of v from `version --json` run
+// through __exec with the machine's env.
+func probeDaemonThroughExec(ctx context.Context, m Machine, v *RemoteVersion) {
+	v.Daemon, v.DaemonError = "", ""
+	so, se, code, err := sshExec(ctx, m, []string{"version", "--json"}, nil)
+	switch {
+	case err != nil:
+		v.DaemonError = err.Error()
+	case code == 2:
+		v.DaemonError = "unknown: this binary has no __exec (old version)"
+	case code != 0:
+		v.DaemonError = fmt.Sprintf("exit %d: %s", code, firstLine(se, "no output"))
+	default:
+		var r RemoteVersion
+		if json.Unmarshal(bytes.TrimSpace(so), &r) != nil || r.Version == "" {
+			v.DaemonError = "bad version output through __exec"
+		} else {
+			v.Daemon, v.DaemonError = r.Daemon, r.DaemonError
+		}
+	}
 }

@@ -107,8 +107,16 @@ func binDir(bin string) string {
 	if i == 0 {
 		return bin[:1]
 	}
-	return bin[:i]
+	dir := bin[:i]
+	// keep the root: C: alone is "the current folder of drive C" in PowerShell,
+	// and \\server\share needs its closing separator
+	if len(dir) == 2 && dir[1] == ':' || uncRootRe.MatchString(dir) {
+		return dir + bin[i:i+1]
+	}
+	return dir
 }
+
+var uncRootRe = regexp.MustCompile(`^(?:\\\\|//)[^\\/]+[\\/][^\\/]+$`)
 
 // staleDaemon is the drift note for a running daemon that is not this
 // release: the new binary is on disk but the old daemon still serves. sync
