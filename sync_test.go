@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -249,7 +250,9 @@ func TestSyncProfilesCopiesFileNeverKeys(t *testing.T) {
 }
 
 func TestVersionJSON(t *testing.T) {
+	setHome(t)
 	out, _ := capture(t)
+	// no daemon: "daemon" is the empty string
 	if err := dispatch("version", []string{"--json"}); err != nil {
 		t.Fatal(err)
 	}
@@ -257,12 +260,90 @@ func TestVersionJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &m); err != nil {
 		t.Fatal(err)
 	}
-	if len(m) != 3 || m["version"] != version || m["os"] != runtimeOS || m["arch"] != runtimeArch {
+	if len(m) != 4 || m["version"] != version || m["os"] != runtimeOS || m["arch"] != runtimeArch {
 		t.Errorf("version --json = %v", m)
+	}
+	if d, ok := m["daemon"]; !ok || d != "" {
+		t.Errorf("no daemon: daemon = %q (present %v)", d, ok)
+	}
+	// a running daemon: its version, which may differ from this binary's
+	useHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"ok":true,"version":"v0.0.9"}`))
+	}))
+	out.b.Reset()
+	if err := dispatch("version", []string{"--json"}); err != nil {
+		t.Fatal(err)
+	}
+	m = nil
+	if err := json.Unmarshal([]byte(out.String()), &m); err != nil || m["daemon"] != "v0.0.9" {
+		t.Errorf("running daemon: %v %v", m, err)
 	}
 	out.b.Reset()
 	dispatch("version", nil)
 	if strings.TrimSpace(out.String()) != version {
 		t.Errorf("version = %q", out.String())
+	}
+}
+
+func TestSyncReportsStaleDaemonAsDrift(t *testing.T) {
+	setHome(t)
+	setVersion(t, "v1.2.3")
+	saveMachines([]Machine{{Name: "pika", SSH: "pika", OS: "darwin"}})
+	installed := false
+	ssh := fakeSSH(t, func(c sshCall) sshReply {
+		if len(c.args) == 1 { // the installer
+			installed = true
+			return sshReply{}
+		}
+		return sshReply{out: `{"version":"v1.2.3","os":"darwin","arch":"arm64","daemon":"v1.0.0"}`}
+	})
+	out, _ := capture(t)
+	for _, args := range [][]string{{"--check"}, nil} {
+		out.b.Reset()
+		err := cmdSync(args)
+		var ee errExit
+		if !errors.As(err, &ee) || ee.Code != 1 {
+			t.Errorf("%v: stale daemon must exit 1: %v", args, err)
+		}
+		if !strings.Contains(out.String(), "pika: ok v1.2.3 (daemon v1.0.0: restart needed)") {
+			t.Errorf("%v: output:\n%s", args, out.String())
+		}
+	}
+	if installed {
+		t.Error("the installer ran although the binary is current")
+	}
+	// never kills anything: only version reads
+	for _, c := range ssh.all() {
+		if len(c.args) != 3 || c.args[1] != "version" {
+			t.Errorf("unexpected call %+v", c)
+		}
+	}
+	// a daemon that matches is plain ok, as is an unknown daemon (no daemon running)
+	for _, d := range []string{"v1.2.3", ""} {
+		fakeSSH(t, func(sshCall) sshReply {
+			return sshReply{out: `{"version":"v1.2.3","os":"darwin","arch":"arm64","daemon":"` + d + `"}`}
+		})
+		out.b.Reset()
+		if err := cmdSync([]string{"--check"}); err != nil || strings.TrimSpace(out.String()) != "pika: ok v1.2.3" {
+			t.Errorf("daemon %q: %v %q", d, err, out.String())
+		}
+	}
+	// after an update the new binary is on disk but the old daemon runs on
+	state := "old"
+	fakeSSH(t, func(c sshCall) sshReply {
+		if len(c.args) == 1 {
+			state = "new"
+			return sshReply{}
+		}
+		if state == "new" {
+			return sshReply{out: `{"version":"v1.2.3","os":"darwin","arch":"arm64","daemon":"v1.0.0"}`}
+		}
+		return sshReply{out: `{"version":"v1.0.0","os":"darwin","arch":"arm64","daemon":"v1.0.0"}`}
+	})
+	out.b.Reset()
+	err := cmdSync(nil)
+	var ee errExit
+	if !errors.As(err, &ee) || !strings.Contains(out.String(), "pika: updated v1.0.0 -> v1.2.3 (daemon v1.0.0: restart needed)") {
+		t.Errorf("update: %v\n%s", err, out.String())
 	}
 }

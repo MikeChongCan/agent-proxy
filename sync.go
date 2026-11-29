@@ -41,6 +41,16 @@ func installCmd(osName, v string) (string, error) {
 	return "", fmt.Errorf("unknown os %q: set it with: fleet-central machine add NAME --os darwin|linux|windows", osName)
 }
 
+// staleDaemon is the drift note for a running daemon that is not this
+// release: the new binary is on disk but the old daemon still serves. sync
+// never restarts it, because that would kill its sessions.
+func staleDaemon(daemon string) string {
+	if daemon == "" || daemon == version {
+		return ""
+	}
+	return fmt.Sprintf("(daemon %s: restart needed)", daemon)
+}
+
 // SyncResult is the outcome for one machine.
 type SyncResult struct {
 	Machine string
@@ -128,7 +138,12 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 		have = "none"
 	}
 	if !missing && v.Version == version {
-		r.say("ok %s", version)
+		if note := staleDaemon(v.Daemon); note != "" {
+			r.say("ok %s %s", version, note)
+			r.Bad = true
+		} else {
+			r.say("ok %s", version)
+		}
 	} else if check {
 		r.say("drift %s (this machine runs %s)", have, version)
 		r.Bad = true
@@ -163,7 +178,12 @@ func syncOne(m Machine, check, profiles bool) SyncResult {
 			r.Bad = true
 			return r
 		}
-		r.say("updated %s -> %s", have, version)
+		if note := staleDaemon(nv.Daemon); note != "" {
+			r.say("updated %s -> %s %s", have, version, note)
+			r.Bad = true
+		} else {
+			r.say("updated %s -> %s", have, version)
+		}
 	}
 	if profiles {
 		if check {

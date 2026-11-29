@@ -551,6 +551,9 @@ type RemoteVersion struct {
 	Version string `json:"version"`
 	OS      string `json:"os"`
 	Arch    string `json:"arch"`
+	// Daemon is the version of the running daemon on that machine ("" if none).
+	// The binary on disk can be new while the daemon still runs the old one.
+	Daemon string `json:"daemon"`
 }
 
 // detectRemote runs `fleet-central version --json` on a machine, directly

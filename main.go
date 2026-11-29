@@ -237,7 +237,13 @@ func dispatch(cmd string, args []string) error {
 func cmdVersion(args []string) error {
 	for _, a := range args {
 		if a == "--json" || a == "-json" {
-			return printJSON(RemoteVersion{Version: version, OS: runtime.GOOS, Arch: runtime.GOARCH})
+			rv := RemoteVersion{Version: version, OS: runtime.GOOS, Arch: runtime.GOARCH}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if h, err := newClient().health(ctx); err == nil {
+				rv.Daemon = h.Version
+			}
+			return printJSON(rv)
 		}
 	}
 	fmt.Fprintln(outW, version)
