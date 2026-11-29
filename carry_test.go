@@ -255,6 +255,8 @@ func TestCarryNoKillWhenNewSessionNeverIdle(t *testing.T) {
 	}
 }
 
+// An existing file is never opened for writing: the transcript goes to a new
+// file with mode 0600 (see also TestCarryCreatesExclusiveAbsolutePrivateFile).
 func TestCarryFileModeWhenFileExists(t *testing.T) {
 	setHome(t)
 	carryRig(t, SpawnOpts{Cmd: []string{"agentx"}})
@@ -269,7 +271,10 @@ func TestCarryFileModeWhenFileExists(t *testing.T) {
 	if err := cmdCarry([]string{"old", "--name", "again"}); err != nil {
 		t.Fatal(err)
 	}
-	assertPrivate(t, f)
+	if b := readFileT(t, f); string(b) != "old" {
+		t.Errorf("the existing file was changed: %q", b)
+	}
+	assertPrivate(t, filepath.Join(carryDir(), "again-2.md"))
 }
 
 func TestCarryNameAndLine(t *testing.T) {

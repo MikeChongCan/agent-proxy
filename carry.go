@@ -28,16 +28,57 @@ func carryLine(file, from string) string {
 
 // carryName picks a free session name for the new session.
 func carryName(old string, taken map[string]bool) string {
-	base := old
-	if len(base) > 28 {
-		base = base[:28]
-	}
 	for i := 1; ; i++ {
-		n := fmt.Sprintf("%s-c%d", base, i)
+		suffix := fmt.Sprintf("-c%d", i)
+		base := old
+		if max := 32 - len(suffix); len(base) > max {
+			base = base[:max]
+		}
+		n := base + suffix
 		if !taken[n] && checkName(n) == nil {
 			return n
 		}
 	}
+}
+
+// writeCarryFile creates ~/.agentproxy/carry/<name>.md with the transcript. The
+// file is new (O_EXCL: never an existing file or a symlink) and private from
+// the first byte. When the name is taken it uses <name>-2.md, <name>-3.md ...
+// It returns the absolute path that was really created.
+func writeCarryFile(name, tail string) (string, error) {
+	dir, err := filepath.Abs(carryDir())
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	data := []byte(strings.TrimRight(tail, "\n") + "\n")
+	for i := 1; i <= 100; i++ {
+		base := name + ".md"
+		if i > 1 {
+			base = fmt.Sprintf("%s-%d.md", name, i)
+		}
+		p := filepath.Join(dir, base)
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if _, err := f.Write(data); err != nil {
+			f.Close()
+			os.Remove(p)
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(p)
+			return "", err
+		}
+		return p, nil
+	}
+	return "", fmt.Errorf("no free file name for %s in %s", name, dir)
 }
 
 func fetchText(c *client, name string, lines int) (string, error) {
@@ -73,34 +114,26 @@ func cmdCarry(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Validate everything first: nothing is written until the name, the
+	// profile and the account are known to be good.
+	var list []SessionInfo
+	if err := c.do("GET", "/v1/sessions", nil, &list); err != nil {
+		return err
+	}
+	taken := map[string]bool{}
+	for _, s := range list {
+		taken[s.Name] = true
+	}
 	name := *newName
 	if name == "" {
-		var list []SessionInfo
-		if err := c.do("GET", "/v1/sessions", nil, &list); err != nil {
-			return err
-		}
-		taken := map[string]bool{}
-		for _, s := range list {
-			taken[s.Name] = true
-		}
 		name = carryName(info.Name, taken)
 	} else if err := checkName(name); err != nil {
 		return err
+	} else if taken[name] {
+		return fmt.Errorf("session name %q already in use", name)
 	}
 
-	// 2. the file, mode 0600
-	if err := os.MkdirAll(carryDir(), 0o700); err != nil {
-		return err
-	}
-	file := filepath.Join(carryDir(), name+".md")
-	if err := os.WriteFile(file, []byte(strings.TrimRight(tail, "\n")+"\n"), 0o600); err != nil {
-		return err
-	}
-	if err := os.Chmod(file, 0o600); err != nil {
-		return err
-	}
-
-	// 3. the new session: the same profile or cmd, unless a flag changes it
+	// the new session: the same profile or cmd, unless a flag changes it
 	o := SpawnOpts{Name: name, Cwd: info.Cwd, Origin: "carry"}
 	switch {
 	case *profile != "":
@@ -110,8 +143,15 @@ func cmdCarry(args []string) error {
 	default:
 		o.Cmd = info.Cmd
 	}
+	if o.Profile != "" {
+		if _, err := resolveProfile(o.Profile); err != nil {
+			return err
+		}
+	}
+	// The old account goes with the old profile only: a new profile may use
+	// another login (and another config dir).
 	acct := *account
-	if acct == "" {
+	if acct == "" && (*profile == "" || *profile == info.Profile) {
 		acct = info.Account
 	}
 	if acct != "" {
@@ -122,8 +162,17 @@ func cmdCarry(args []string) error {
 	if err := requireDaemonFeatures(c, o); err != nil {
 		return err
 	}
+
+	// 2. the file: absolute, created exclusively, mode 0600
+	file, err := writeCarryFile(name, tail)
+	if err != nil {
+		return err
+	}
+
+	// 3. spawn
 	var ni SessionInfo
 	if err := c.do("POST", "/v1/sessions", o, &ni); err != nil {
+		os.Remove(file) // a transcript for a session that never started
 		return err
 	}
 
