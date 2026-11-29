@@ -412,9 +412,10 @@ func cmdRun(args []string, attach bool) error {
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
 	} else if p := expandHome(*cwd); !filepath.IsAbs(p) {
-		// relative to the caller, not to the daemon's working directory
-		if abs, err := filepath.Abs(p); err == nil {
-			*cwd = abs
+		// relative to the caller, not to the daemon's working directory; no
+		// lexical Clean, so ".." follows symlinks the way the OS does
+		if wd, err := os.Getwd(); err == nil {
+			*cwd = wd + string(filepath.Separator) + p
 		}
 	}
 	if err := ensureDaemon(nil); err != nil {
@@ -784,8 +785,10 @@ func openInDaemon(key string, targets []string, focus bool) ([]OpenResult, error
 	req := map[string]any{"targets": targets, "focus": focus}
 	for _, t := range targets {
 		// a herdr tab must land in the caller's herdr session, not the daemon's
-		if hs := os.Getenv("HERDR_SOCKET_PATH"); t == "herdr" && hs != "" {
-			req["herdr_socket"] = hs
+		// sent even when empty: an unset caller socket means herdr's default,
+		// not the daemon's own HERDR_SOCKET_PATH
+		if t == "herdr" {
+			req["herdr_socket"] = os.Getenv("HERDR_SOCKET_PATH")
 		}
 	}
 	code, err := newClient().doStatus("POST", "/v1/sessions/"+url.PathEscape(key)+"/open", req, &res)
@@ -811,7 +814,7 @@ func openHerdr(key string) error {
 		if err := newClient().do("GET", "/v1/sessions/"+url.PathEscape(key), nil, &info); err != nil {
 			return err
 		}
-		_, err = herdrOpen("", selfPath(), absSockPath(), "", &info, true)
+		_, err = herdrOpen("", selfPath(), absSockPath(), nil, &info, true)
 		return err
 	}
 	if err != nil {

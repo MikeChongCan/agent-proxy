@@ -402,7 +402,7 @@ func (a *API) open(w http.ResponseWriter, r *http.Request) {
 		Targets []string `json:"targets"`
 		Focus   *bool    `json:"focus"`
 		// the caller's HERDR_SOCKET_PATH, used for the herdr target only
-		HerdrSocket string `json:"herdr_socket,omitempty"`
+		HerdrSocket *string `json:"herdr_socket,omitempty"` // nil = old client: daemon's own
 	}
 	if err := decode(r, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})

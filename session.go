@@ -291,7 +291,8 @@ func (s *Session) scanOSCLocked(data []byte) {
 			return
 		}
 		if pEnd >= 0 {
-			if p := b[j+2 : pEnd]; bytes.HasPrefix(p, []byte("7501;")) {
+			// same size limit as the viewer's scanner, so both accept the same records
+			if p := b[j+2 : pEnd]; len(p) <= oscTailMax && bytes.HasPrefix(p, []byte("7501;")) {
 				s.onOSC7501Locked(string(p[5:]))
 			}
 		}
@@ -797,9 +798,12 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 		cwd, _ = os.UserHomeDir()
 	}
 	// The child resolves a relative cwd against the daemon's; store that
-	// absolute path, so every host view starts in the same directory.
-	if a, err := filepath.Abs(cwd); err == nil && cwd != "" {
-		cwd = a
+	// absolute path, so every host view starts in the same directory. No
+	// lexical Clean: ".." must follow symlinks the way the OS does.
+	if cwd != "" && !filepath.IsAbs(cwd) {
+		if wd, err := os.Getwd(); err == nil {
+			cwd = wd + string(filepath.Separator) + cwd
+		}
 	}
 	agent := filepath.Base(o.Cmd[0])
 

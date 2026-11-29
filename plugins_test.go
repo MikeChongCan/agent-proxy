@@ -1420,6 +1420,124 @@ func TestOpenHerdrPassesCallerSocket(t *testing.T) {
 	}
 }
 
+// S19 (round 2): a caller with no HERDR_SOCKET_PATH gets herdr's default
+// socket, not the daemon's own.
+func TestOpenHerdrCallerWithoutSocketDropsDaemonSocket(t *testing.T) {
+	m := newFakeManager(t)
+	m.cfg.HerdrBin = "/opt/herdr"
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "rev"})
+	serveUnix(t, (&API{m: m}).Handler(false))
+	f := newFakeHosts(t)
+	var mu sync.Mutex
+	var envs [][]string
+	old := runEnv
+	runEnv = func(env []string, out bool, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		envs = append(envs, env)
+		mu.Unlock()
+		return f.run("herdr", args...)
+	}
+	t.Cleanup(func() { runEnv = old })
+	t.Setenv("HERDR_SOCKET_PATH", "")
+	if err := openHerdr(s.Name); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(envs) != 2 {
+		t.Fatalf("herdr calls %v", envs)
+	}
+	for _, e := range envs {
+		if indexOf(e, "-HERDR_SOCKET_PATH") < 0 {
+			t.Fatalf("env %v keeps the daemon's herdr socket", e)
+		}
+	}
+}
+
+// S22 (round 2): ".." in a relative cwd follows symlinks like the OS does;
+// it is not cleaned away lexically.
+func TestSpawnRelativeCwdKeepsDotDotThroughSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real", "inner")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "lnk")); err != nil {
+		t.Skip("no symlinks:", err)
+	}
+	wd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	m := newFakeManager(t)
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "dotdot", Cwd: "lnk" + string(filepath.Separator) + ".."})
+	got, err := filepath.EvalSymlinks(s.Info().Cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.EvalSymlinks(filepath.Join(dir, "real"))
+	if got != want {
+		t.Fatalf("cwd %s resolves to %s, want %s", s.Info().Cwd, got, want)
+	}
+}
+
+// S26 (round 2): the daemon ignores a complete record longer than the
+// viewer's limit, so both accept the same records.
+func TestScannerRecordOverLimitIgnored(t *testing.T) {
+	m := newFakeManager(t)
+	s, _ := spawnFake(t, m, SpawnOpts{Name: "scan"})
+	s.onOutput([]byte(osc("state=blocked:app=a:msg=" + strings.Repeat("QUFB", oscTailMax/4+1))))
+	if st, _, _ := statusOf(s); st == "blocked" {
+		t.Fatal("record over the limit was accepted")
+	}
+}
+
+// S31: shutdown waits for a herdr report that is already in flight, then
+// releases.
+func TestReporterFinishWaitsForInFlightReport(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	gate := make(chan struct{})
+	old := runTimeout
+	runTimeout = func(_ time.Duration, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		first := len(calls) == 0
+		calls = append(calls, args[1])
+		mu.Unlock()
+		if first {
+			<-gate
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { runTimeout = old })
+	got := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(calls, ",")
+	}
+	r, _ := newTestReporter(t, map[string]string{"HERDR_PANE_ID": "w1:p1"})
+	r.onHello(&SessionInfo{ID: "s0123456789", Agent: "claude"})
+	r.onStatus("claude", "working", "heuristic", "")
+	waitFor(t, "report in flight", func() bool { return got() == "report-agent" })
+	done := make(chan struct{})
+	go func() { r.finish(); close(done) }()
+	time.Sleep(150 * time.Millisecond)
+	if g := got(); g != "report-agent" {
+		t.Fatalf("release ran while a report was in flight: %s", g)
+	}
+	select {
+	case <-done:
+		t.Fatal("finish returned while a report was in flight")
+	default:
+	}
+	close(gate)
+	<-done
+	if g := got(); g != "report-agent,release-agent" {
+		t.Fatalf("calls %s", g)
+	}
+}
+
 // S20: a client blocked writing to a child that does not read stdin must not
 // stop a new viewer from getting live output.
 func TestBlockedInputDoesNotStallNewAttach(t *testing.T) {
@@ -1593,5 +1711,9 @@ func TestOpenRexProbeErrors(t *testing.T) {
 	f.rexProc["block:1"] = "not json"
 	if r := openOne(t, m, s, "rex", true); r.Error == "" {
 		t.Fatalf("bad probe reply not returned: %v", r)
+	}
+	f.rexProc["block:1"] = "null"
+	if r := openOne(t, m, s, "rex", true); r.Error == "" {
+		t.Fatalf("null probe reply not returned: %v", r)
 	}
 }

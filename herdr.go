@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,12 +47,13 @@ func splitTargets(list string) []string {
 // `agentproxy attach --sock <socket> <id>`, so it binds to this daemon and
 // this session, never to a name.
 func (m *Manager) Open(s *Session, targets []string, focus bool) []OpenResult {
-	return m.OpenWith(s, targets, focus, "")
+	return m.OpenWith(s, targets, focus, nil)
 }
 
 // OpenWith is Open with the caller's herdr socket (HERDR_SOCKET_PATH), so a
-// herdr tab lands in the caller's herdr session. "" uses the daemon's own.
-func (m *Manager) OpenWith(s *Session, targets []string, focus bool, herdrSock string) []OpenResult {
+// herdr tab lands in the caller's herdr session. nil uses the daemon's own;
+// "" means the caller has none (herdr's default socket).
+func (m *Manager) OpenWith(s *Session, targets []string, focus bool, herdrSock *string) []OpenResult {
 	info := s.Info()
 	var res []OpenResult
 	for _, t := range targets {
@@ -136,7 +138,8 @@ var runOut = func(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).Output()
 }
 
-// runEnv runs a host CLI with extra environment (KEY=VALUE). out=true
+// runEnv runs a host CLI with extra environment (KEY=VALUE; "-KEY" removes
+// KEY). out=true
 // returns only stdout. With no extra environment it is runOut or runCmd.
 // Tests replace it.
 var runEnv = func(env []string, out bool, name string, args ...string) ([]byte, error) {
@@ -147,7 +150,24 @@ var runEnv = func(env []string, out bool, name string, args ...string) ([]byte, 
 		return runCmd(name, args...)
 	}
 	cmd := exec.Command(name, args...)
-	cmd.Env = append(os.Environ(), env...)
+	drop := map[string]bool{}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "-") {
+			drop[kv[1:]] = true
+		} else if k, _, ok := strings.Cut(kv, "="); ok {
+			drop[k] = true // replaced below
+		}
+	}
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); !drop[k] {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "-") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
 	if out {
 		return cmd.Output()
 	}
@@ -379,6 +399,9 @@ func rexBlockState(bin, sid, block string) (string, error) {
 		Child    json.RawMessage `json:"child"`
 		LastExit json.RawMessage `json:"last_exit"`
 	}
+	if t := bytes.TrimSpace(out); len(t) == 0 || t[0] != '{' {
+		return "", fmt.Errorf("rex terminal.process %s: no reply object: %s", block, t)
+	}
 	if err := json.Unmarshal(out, &p); err != nil {
 		return "", fmt.Errorf("rex terminal.process %s: bad JSON: %v", block, err)
 	}
@@ -402,7 +425,7 @@ func rexBlockState(bin, sid, block string) (string, error) {
 //
 // herdrSock, when set, is the caller's HERDR_SOCKET_PATH: both commands run
 // with it, so the tab lands in the caller's herdr session.
-func herdrOpen(bin, self, sock, herdrSock string, info *SessionInfo, focus bool) (string, error) {
+func herdrOpen(bin, self, sock string, herdrSock *string, info *SessionInfo, focus bool) (string, error) {
 	if bin == "" {
 		bin = herdrBin()
 	}
@@ -418,8 +441,12 @@ func herdrOpen(bin, self, sock, herdrSock string, info *SessionInfo, focus bool)
 		args = append(args, "--no-focus")
 	}
 	var env []string
-	if herdrSock != "" {
-		env = []string{"HERDR_SOCKET_PATH=" + herdrSock}
+	switch {
+	case herdrSock == nil: // old client: the daemon's own environment
+	case *herdrSock == "":
+		env = []string{"-HERDR_SOCKET_PATH"} // caller has none: herdr's default
+	default:
+		env = []string{"HERDR_SOCKET_PATH=" + *herdrSock}
 	}
 	out, err := runEnv(env, true, bin, args...)
 	if err != nil {
