@@ -26,6 +26,7 @@
     }
 
     $name = "fleet-central_windows_$arch"
+    $binName = 'fleet-central.exe'
     if ($env:AGENTPROXY_BASE_URL) {
         $base = $env:AGENTPROXY_BASE_URL.TrimEnd('/')
     } elseif ($version -eq 'latest') {
@@ -34,13 +35,60 @@
         $base = "https://github.com/$repo/releases/download/$version"
     }
 
+    # Download a file; return 404 when the server says so (a release older than
+    # the rename), 200 on success. Any other failure is thrown.
+    function Get-File($uri, $out) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $out
+            return 200
+        } catch {
+            $resp = $_.Exception.Response
+            if ($resp -and [int]$resp.StatusCode -eq 404) { return 404 }
+            throw
+        }
+    }
+
+    # A running exe cannot be overwritten or deleted, but it can be renamed:
+    # move it to <path>.old (an older .old is removed first; a locked one is
+    # skipped for .old2 .. .old9). Returns the new place, or $null if nothing was there.
+    function Move-Aside($path) {
+        if (-not (Test-Path $path)) { return $null }
+        foreach ($suffix in '.old', '.old2', '.old3', '.old4', '.old5', '.old6', '.old7', '.old8', '.old9') {
+            $aside = "$path$suffix"
+            Remove-Item -Force $aside -ErrorAction SilentlyContinue
+            if (Test-Path $aside) { continue }
+            try { Move-Item -Force -Path $path -Destination $aside -ErrorAction Stop; return $aside } catch { continue }
+        }
+        throw "cannot move $path aside (is it locked?)"
+    }
+
+    # Put $src at $dst. The old file is moved aside first; if the copy fails it is moved back.
+    function Install-Exe($src, $dst) {
+        $aside = Move-Aside $dst
+        try {
+            Copy-Item -Force $src $dst -ErrorAction Stop
+        } catch {
+            if ($aside -and -not (Test-Path $dst)) { Move-Item -Force -Path $aside -Destination $dst -ErrorAction SilentlyContinue }
+            throw
+        }
+    }
+
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-central-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
         Write-Host "fleet-central: downloading $name ($version)"
         $zip = Join-Path $tmp "$name.zip"
         $sums = Join-Path $tmp 'checksums.txt'
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.zip" -OutFile $zip
+        $code = Get-File "$base/$name.zip" $zip
+        if ($code -eq 404) {
+            # v0.1.0 to v0.4.0 publish agent-proxy_windows_<arch> archives with agent-proxy.exe
+            $name = "agent-proxy_windows_$arch"
+            $binName = 'agent-proxy.exe'
+            Write-Host "fleet-central: no fleet-central archive in this release, trying $name"
+            $zip = Join-Path $tmp "$name.zip"
+            $code = Get-File "$base/$name.zip" $zip
+            if ($code -ne 200) { throw "fleet-central: download failed: HTTP $code for $base/$name.zip (is the release $version published?)" }
+        }
         Invoke-WebRequest -UseBasicParsing -Uri "$base/checksums.txt" -OutFile $sums
 
         $want = $null
@@ -55,22 +103,26 @@
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $exe = Join-Path $dir 'fleet-central.exe'
         try {
-            Copy-Item -Force (Join-Path $tmp "$name\fleet-central.exe") $exe
+            Install-Exe (Join-Path $tmp "$name\$binName") $exe
         } catch {
-            throw "fleet-central: cannot replace $exe (is the daemon running? stop it with: taskkill /F /IM fleet-central.exe)"
+            throw "fleet-central: cannot replace $exe ($_)"
         }
-        Copy-Item -Force (Join-Path $tmp "$name\README.md") $dir
-        Copy-Item -Force -Recurse (Join-Path $tmp "$name\skills") $dir
+        if (Test-Path (Join-Path $tmp "$name\README.md")) { Copy-Item -Force (Join-Path $tmp "$name\README.md") $dir }
+        if (Test-Path (Join-Path $tmp "$name\skills")) { Copy-Item -Force -Recurse (Join-Path $tmp "$name\skills") $dir }
         # Old names keep working: copies of the new binary (Windows has no cheap links).
-        # A running old daemon locks its exe; then the copy is skipped with a warning.
-        foreach ($old in 'agent-proxy.exe', 'agentproxy.exe') {
+        # A running old daemon keeps its renamed file; a copy that still fails is a warning.
+        $copied = @()
+        foreach ($oldName in 'agent-proxy.exe', 'agentproxy.exe') {
             try {
-                Copy-Item -Force $exe (Join-Path $dir $old)
+                Install-Exe $exe (Join-Path $dir $oldName)
+                $copied += $oldName
             } catch {
-                Write-Warning "fleet-central: could not update $old (is it running?): $_"
+                Write-Warning "fleet-central: could not update $oldName (is it running?): $_"
             }
         }
-        Write-Host "fleet-central: copied fleet-central.exe to agent-proxy.exe and agentproxy.exe"
+        if ($copied.Count -gt 0) {
+            Write-Host "fleet-central: copied fleet-central.exe to $($copied -join ' and ')"
+        }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
