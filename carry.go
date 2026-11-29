@@ -119,6 +119,9 @@ func cmdCarry(args []string) error {
 			return err
 		}
 	}
+	if err := requireDaemonFeatures(c, o); err != nil {
+		return err
+	}
 	var ni SessionInfo
 	if err := c.do("POST", "/v1/sessions", o, &ni); err != nil {
 		return err

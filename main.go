@@ -407,6 +407,57 @@ func (c *client) alive() bool {
 	return resp.StatusCode == 200
 }
 
+// daemonHealth is the answer of /v1/health.
+type daemonHealth struct {
+	Version  string   `json:"version"`
+	Features []string `json:"features"`
+}
+
+func (c *client) health(ctx context.Context) (daemonHealth, error) {
+	var h daemonHealth
+	err := c.doCtx(ctx, "GET", "/v1/health", nil, &h)
+	return h, err
+}
+
+// requireDaemonFeatures fails when o uses profile, account or unset and the
+// running daemon is too old to know them (it would ignore them and start
+// something else). It never restarts the daemon: that would kill sessions.
+func requireDaemonFeatures(c *client, o SpawnOpts) error {
+	var need, flags []string
+	if o.Profile != "" {
+		need, flags = append(need, "profiles"), append(flags, "--profile")
+	}
+	if o.Account != "" {
+		need, flags = append(need, "account"), append(flags, "--account")
+	}
+	if len(o.Unset) > 0 && o.Account == "" {
+		need, flags = append(need, "unset"), append(flags, "--profile/--account")
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	h, err := c.health(ctx)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, f := range h.Features {
+		have[f] = true
+	}
+	for _, n := range need {
+		if !have[n] {
+			v := h.Version
+			if v == "" {
+				v = "unknown version"
+			}
+			return fmt.Errorf("the running daemon (%s) is too old for %s: restart it when its sessions are done (pkill -f 'fleet-central serve'; fleet-central serve --daemon ...)", v, strings.Join(flags, "/"))
+		}
+	}
+	return nil
+}
+
 func (c *client) do(method, path string, body, out any) error {
 	_, err := c.doStatus(context.Background(), method, path, body, out)
 	return err
@@ -503,6 +554,9 @@ func cmdRun(args []string, attach bool) error {
 	}
 	if attach && pty.IsTerminal(os.Stdout) {
 		o.Cols, o.Rows, _ = pty.GetSize(os.Stdout)
+	}
+	if err := requireDaemonFeatures(newClient(), o); err != nil {
+		return err
 	}
 	var info SessionInfo
 	if err := newClient().do("POST", "/v1/sessions", o, &info); err != nil {

@@ -74,11 +74,11 @@ func TestStatusOrderUnreachableAndJSONShape(t *testing.T) {
 	if strings.Join(order, " ") != want {
 		t.Errorf("order:\n got %s\nwant %s", strings.Join(order, " "), want)
 	}
+	// the keys of the JSON shape (row 0 is the blocked pika session; account is omitted when empty)
 	for _, key := range []string{"machine", "name", "id", "status", "source", "account", "clients", "age_seconds", "cmd"} {
-		if _, ok := rows[2]["name"]; !ok {
-			t.Fatal("no name")
+		if _, ok := rows[0][key]; !ok && key != "account" {
+			t.Errorf("row 0 lacks key %q: %v", key, rows[0])
 		}
-		_ = key
 	}
 	busy := rows[1]
 	for key, want := range map[string]any{"machine": "local", "name": "busy", "id": "s3", "status": "working", "account": "2", "clients": float64(1)} {
