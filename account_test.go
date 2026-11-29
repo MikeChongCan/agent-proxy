@@ -80,7 +80,8 @@ func TestRemainingQuotaPacedDays(t *testing.T) {
 
 func TestKeychainServiceHash(t *testing.T) {
 	dir := filepath.Join(string(filepath.Separator), "Users", "test", ".claude-account2")
-	sum := sha256.Sum256([]byte(dir))
+	abs, _ := filepath.Abs(dir) // on Windows this adds the drive letter
+	sum := sha256.Sum256([]byte(abs))
 	want := hex.EncodeToString(sum[:])[:8]
 	if got := keychainHash(dir); got != want {
 		t.Errorf("hash = %s, want %s", got, want)
