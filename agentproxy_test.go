@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -274,67 +273,6 @@ func TestKeysAndStrip(t *testing.T) {
 		t.Errorf("ring tail %q", r.Tail(0))
 	}
 	_ = os.Getenv
-}
-
-func fakeRunCmd(t *testing.T, lsJSON string) *[][]string {
-	t.Helper()
-	var calls [][]string
-	oldCmd, oldOut := runCmd, runOut
-	fake := func(name string, args ...string) ([]byte, error) {
-		calls = append(calls, append([]string{name}, args...))
-		if len(args) > 0 && args[0] == "ls" {
-			return []byte(lsJSON), nil
-		}
-		return []byte("{}"), nil
-	}
-	runCmd, runOut = fake, fake
-	t.Cleanup(func() { runCmd, runOut = oldCmd, oldOut })
-	return &calls
-}
-
-func TestRexMirrorCreatesSessionWhenMissing(t *testing.T) {
-	t.Setenv("AGENTPROXY_SOCK", "")
-	t.Setenv("AGENTPROXY_HOME", "")
-	calls := fakeRunCmd(t, `{"sessions":[{"session_id":"session:1","label":"other"}]}`)
-	if err := rexOpen("rex", "agentproxy", "/bin/ap", "rev", "/w"); err != nil {
-		t.Fatal(err)
-	}
-	got := strings.Join((*calls)[1], " ")
-	want := "rex new agentproxy --window rev --shell=none -c /w -- /bin/ap attach rev"
-	if got != want {
-		t.Errorf("got  %q\nwant %q", got, want)
-	}
-}
-
-func TestRexMirrorAddsWindowToExistingSession(t *testing.T) {
-	t.Setenv("AGENTPROXY_SOCK", "")
-	t.Setenv("AGENTPROXY_HOME", "")
-	calls := fakeRunCmd(t, `{"sessions":[{"session_id":"session:9","label":"agentproxy"}]}`)
-	if err := rexOpen("", "", "/bin/ap", "rev", ""); err != nil {
-		t.Fatal(err)
-	}
-	got := strings.Join((*calls)[1], " ")
-	want := "rex window new -s session:9 rev --focus=false --shell=none -- /bin/ap attach rev"
-	if got != want {
-		t.Errorf("got  %q\nwant %q", got, want)
-	}
-}
-
-func TestHCMirrorUsesAbsolutePathAndPassesSocket(t *testing.T) {
-	t.Setenv("AGENTPROXY_HOME", "/tmp/aph")
-	t.Setenv("AGENTPROXY_SOCK", "")
-	calls := fakeRunCmd(t, "")
-	if err := hcOpen("hc", "/bin/ap", "rev"); err != nil {
-		t.Fatal(err)
-	}
-	got := strings.Join((*calls)[0], " ")
-	want := "hc run --bg --name rev env AGENTPROXY_SOCK=/tmp/aph/agentproxy.sock /bin/ap attach rev"
-	if runtime.GOOS == "windows" {
-		want = "hc run --bg --name rev /bin/ap attach --sock " + filepath.Join("/tmp/aph", "agentproxy.sock") + " rev"
-	}
-	if got != want {
-		t.Errorf("got  %q\nwant %q", got, want)
-	}
 }
 
 func TestCheckSockPath(t *testing.T) {

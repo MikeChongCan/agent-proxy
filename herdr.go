@@ -1,87 +1,130 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
-	"runtime"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
 
-// mirror opens a viewer for a session in herdr, herdr-core and/or Rex so a
-// session started anywhere shows up in every frontend automatically.
-func (m *Manager) mirror(s *Session, targets string) {
-	for _, t := range strings.Split(targets, ",") {
+// ---------- opening a session in a host (hc, Rex, herdr) ----------
+
+// OpenResult is the outcome of opening a session in one host.
+type OpenResult struct {
+	Target string `json:"target"`
+	Action string `json:"action,omitempty"` // created | exists | focused
+	Error  string `json:"error,omitempty"`
+}
+
+// One mutex per target serializes lookup and create in the daemon, so a
+// spawn-time mirror and an `open` cannot both create a view.
+var (
+	hcMu    sync.Mutex
+	rexMu   sync.Mutex
+	herdrMu sync.Mutex
+)
+
+// splitTargets parses "hc,rex" into its targets.
+func splitTargets(list string) []string {
+	var out []string
+	for _, t := range strings.Split(list, ",") {
+		if t = strings.TrimSpace(t); t != "" && t != "none" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Open opens a view of the session in each target host. The view runs
+// `agentproxy attach --sock <socket> <id>`, so it binds to this daemon and
+// this session, never to a name.
+func (m *Manager) Open(s *Session, targets []string, focus bool) []OpenResult {
+	return m.OpenWith(s, targets, focus, nil)
+}
+
+// OpenWith is Open with the caller's herdr socket (HERDR_SOCKET_PATH), so a
+// herdr tab lands in the caller's herdr session. nil uses the daemon's own;
+// "" means the caller has none (herdr's default socket).
+func (m *Manager) OpenWith(s *Session, targets []string, focus bool, herdrSock *string) []OpenResult {
+	info := s.Info()
+	var res []OpenResult
+	for _, t := range targets {
+		r := OpenResult{Target: t}
 		var err error
-		switch strings.TrimSpace(t) {
-		case "herdr":
-			err = herdrOpen(m.cfg.HerdrBin, m.cfg.Self, s.Name, s.Cwd, s.Origin == "herdr-plugin")
-		case "hc":
-			err = hcOpen(m.cfg.HCBin, m.cfg.Self, s.Name)
-		case "rex":
-			err = rexOpen(m.cfg.RexBin, m.cfg.RexSession, m.cfg.Self, s.Name, s.Cwd)
-		case "", "none":
-		default:
-			err = fmt.Errorf("unknown mirror target %q", t)
+		if info.Exited {
+			err = errExited
+		} else {
+			switch t {
+			case "hc":
+				r.Action, err = hcOpen(m.cfg.HCBin, m.cfg.Self, m.sock(), info)
+			case "rex":
+				r.Action, err = rexOpen(m.cfg.RexBin, m.cfg.RexSession, m.cfg.Self, m.sock(), info, focus)
+			case "herdr":
+				r.Action, err = herdrOpen(m.cfg.HerdrBin, m.cfg.Self, m.sock(), herdrSock, info, focus)
+			default:
+				err = fmt.Errorf("unknown target %q (use hc, rex or herdr)", t)
+			}
 		}
 		if err != nil {
-			log.Printf("mirror %s -> %s: %v", s.Name, t, err)
+			r.Action, r.Error = "", err.Error()
+		}
+		res = append(res, r)
+	}
+	return res
+}
+
+// mirror opens a session in its spawn-time targets. Mirrors never take
+// focus, except the herdr plugin's own "new" action.
+func (m *Manager) mirror(s *Session, targets string) {
+	for _, t := range splitTargets(targets) {
+		focus := t == "herdr" && s.Origin == "herdr-plugin"
+		for _, r := range m.Open(s, []string{t}, focus) {
+			if r.Error != "" {
+				log.Printf("mirror %s -> %s: %s", s.Name, t, r.Error)
+			}
 		}
 	}
 }
 
-// herdrOpen creates a herdr tab whose root pane runs `agentproxy attach NAME`.
-//
-//	herdr tab create --label NAME --cwd DIR [--no-focus]  → .result.root_pane.pane_id
-//	herdr pane run <pane_id> "agentproxy attach NAME"
-func herdrOpen(bin, self, name, cwd string, focus bool) error {
-	if bin == "" {
-		bin = herdrBin()
+// sock is the daemon's effective socket, absolute (viewers run in the
+// session's cwd).
+func (m *Manager) sock() string {
+	if m.cfg.Sock != "" {
+		return m.cfg.Sock
 	}
-	args := []string{"tab", "create", "--label", name}
-	if cwd != "" {
-		args = append(args, "--cwd", cwd)
-	}
-	if focus {
-		args = append(args, "--focus")
-	} else {
-		args = append(args, "--no-focus")
-	}
-	out, err := exec.Command(bin, args...).Output()
-	if err != nil {
-		return fmt.Errorf("%s %s: %w", bin, strings.Join(args, " "), errDetail(err))
-	}
-	pane := findPaneID(out)
-	if pane == "" {
-		return fmt.Errorf("could not find pane_id in herdr output: %s", out)
-	}
-	var parts []string
-	for _, a := range attachArgv(attachCmdName(self), name) {
-		parts = append(parts, shellQuote(a))
-	}
-	cmdline := strings.Join(parts, " ")
-	if out, err := exec.Command(bin, "pane", "run", pane, cmdline).CombinedOutput(); err != nil {
-		return fmt.Errorf("herdr pane run: %w: %s", err, out)
-	}
-	return nil
+	return absSockPath()
 }
 
-// hcOpen starts a persistent herdr-core terminal that views the session.
-func hcOpen(bin, self, name string) error {
-	if bin == "" {
-		bin = "hc"
+func absSockPath() string {
+	p := sockPath()
+	if a, err := filepath.Abs(p); err == nil {
+		return a
 	}
-	args := append([]string{"run", "--bg", "--name", name}, attachArgv(viewerCmd(self), name)...)
-	out, err := runCmd(bin, args...)
-	if err != nil {
-		return fmt.Errorf("hc run: %w: %s", err, out)
+	return p
+}
+
+// attachArgv is the viewer and resume command line. It always names the
+// socket and the session ID, so a host's own AGENTPROXY_SOCK or
+// AGENTPROXY_HOME cannot point it at another daemon or session.
+func attachArgv(cmd, sock, id string) []string {
+	return []string{cmd, "attach", "--sock", sock, id}
+}
+
+// viewerCmd is the agentproxy binary a frontend server (hc, Rex) runs. Those
+// servers have their own PATH, so prefer the absolute path of this binary.
+func viewerCmd(self string) string {
+	if self != "" {
+		return self
 	}
-	return nil
+	return "agentproxy"
 }
 
 // runCmd runs a frontend CLI and returns its combined output. Tests replace it.
@@ -95,33 +138,149 @@ var runOut = func(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).Output()
 }
 
-// rexMu serializes rexOpen, so that two sessions spawned at the same time
-// cannot both create the Rex session.
-var rexMu sync.Mutex
+// runEnv runs a host CLI with extra environment (KEY=VALUE; "-KEY" removes
+// KEY). out=true
+// returns only stdout. With no extra environment it is runOut or runCmd.
+// Tests replace it.
+var runEnv = func(env []string, out bool, name string, args ...string) ([]byte, error) {
+	if len(env) == 0 {
+		if out {
+			return runOut(name, args...)
+		}
+		return runCmd(name, args...)
+	}
+	cmd := exec.Command(name, args...)
+	drop := map[string]bool{}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "-") {
+			drop[kv[1:]] = true
+		} else if k, _, ok := strings.Cut(kv, "="); ok {
+			drop[k] = true // replaced below
+		}
+	}
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); !drop[k] {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "-") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	if out {
+		return cmd.Output()
+	}
+	return cmd.CombinedOutput()
+}
 
-// rexOpen opens a viewer for the session as a new window in one Rex session
-// (default label "agentproxy"). The Rex session is created on first use.
+// ---------- hc (herdr-core) ----------
+
+const hcLabel = "agentproxy.session"
+
+// hcOpen starts a persistent herdr-core terminal that views the session, or
+// finds the one that exists (by the agentproxy.session=<id> label). hc has
+// no focus command, so an existing view gives "exists".
+func hcOpen(bin, self, sock string, info *SessionInfo) (string, error) {
+	if bin == "" {
+		bin = "hc"
+	}
+	hcMu.Lock()
+	defer hcMu.Unlock()
+	label := hcLabel + "=" + info.ID
+	if out, err := runOut(bin, "ls", "--json", "--label", label); err == nil {
+		var ls struct {
+			Terminals []struct {
+				State string `json:"state"`
+			} `json:"terminals"`
+		}
+		if err := json.Unmarshal(out, &ls); err != nil {
+			return "", fmt.Errorf("hc ls: bad JSON: %v", err)
+		}
+		for _, t := range ls.Terminals {
+			if t.State == "live" {
+				return "exists", nil
+			}
+		}
+	} else {
+		return "", fmt.Errorf("hc ls: %w", errDetail(err))
+	}
+	name := info.Name
+	if hcLive(bin, name) {
+		name = truncName(info.Name, 20) + "-" + info.ID
+	}
+	argv := attachArgv(viewerCmd(self), sock, info.ID)
+	run := func(name string) ([]byte, error) {
+		args := []string{"run", "--bg", "--rm", "--no-parent", "--outlive-parent"}
+		if info.Cwd != "" {
+			args = append(args, "--cwd", info.Cwd)
+		}
+		args = append(args, "--name", name, "--label", label, "--")
+		return runCmd(bin, append(args, argv...)...)
+	}
+	out, err := run(name)
+	if err != nil && hcNameTaken(out) {
+		// another hc client won a race for the name
+		out, err = run("ap-" + info.ID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("hc run: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return "created", nil
+}
+
+// hcLive reports whether `hc get NAME` shows a live terminal.
+func hcLive(bin, name string) bool {
+	out, err := runOut(bin, "get", name, "--json")
+	if err != nil {
+		return false
+	}
+	var t struct {
+		State string `json:"state"`
+	}
+	return json.Unmarshal(out, &t) == nil && t.State == "live"
+}
+
+func hcNameTaken(out []byte) bool {
+	s := string(out)
+	return strings.Contains(s, "name_taken") || strings.Contains(s, "already named")
+}
+
+func truncName(s string, n int) string {
+	if len(s) > n {
+		s = s[:n]
+	}
+	return s
+}
+
+// ---------- Rex ----------
+
+const rexShellFlavor = "com.superlogical.terminal.shell"
+
+func rexBlockLabel(id string) string { return "agentproxy:" + id }
+
+// rexOpen opens a viewer for the session as a window in one Rex session
+// (default label "agentproxy"), or finds the one that exists by its block
+// label agentproxy:<id>.
 //
-//	rex ls --json                                   → find .sessions[].label == SESSION
-//	rex window new -s ID NAME --focus=false --shell=none [-c DIR] -- agentproxy attach NAME
-//	rex new SESSION --window NAME --shell=none [-c DIR] -- agentproxy attach NAME   (if missing)
-func rexOpen(bin, session, self, name, cwd string) error {
+//	rex ls --json                                       → session by label or full ID
+//	rex window ls -s SID --json                         → block labeled agentproxy:<id>
+//	rex api call -s SID com.superlogical.terminal.process {block_id, args:{}}
+//	rex api call -s SID session.focus_block | block.close {block_id}
+//	rex api call -s SID session.new_window {window_label, focus, layout}
+//	rex api call session.create {label, initial_windows:[{window_label, layout}]}
+func rexOpen(bin, session, self, sock string, info *SessionInfo, focus bool) (string, error) {
 	if bin == "" {
 		bin = "rex"
 	}
 	if session == "" {
 		session = "agentproxy"
 	}
-	argv := attachArgv(viewerCmd(self), name)
-	opts := []string{"--shell=none"}
-	if cwd != "" {
-		opts = append(opts, "-c", cwd)
-	}
 	rexMu.Lock()
 	defer rexMu.Unlock()
 	out, err := runOut(bin, "ls", "--json")
 	if err != nil {
-		return fmt.Errorf("rex ls: %w", errDetail(err))
+		return "", fmt.Errorf("rex ls: %w", errDetail(err))
 	}
 	var ls struct {
 		Sessions []struct {
@@ -130,48 +289,177 @@ func rexOpen(bin, session, self, name, cwd string) error {
 		} `json:"sessions"`
 	}
 	if err := json.Unmarshal(out, &ls); err != nil {
-		return fmt.Errorf("rex ls: bad JSON: %v", err)
+		return "", fmt.Errorf("rex ls: bad JSON: %v", err)
 	}
-	id := ""
+	sid := ""
 	for _, s := range ls.Sessions {
 		if s.Label == session || s.ID == session { // label or full session ID
-			id = s.ID
+			sid = s.ID
 			break
 		}
 	}
-	var args []string
-	if id == "" {
-		args = append([]string{"new", session, "--window", name}, opts...)
-	} else {
-		args = append([]string{"window", "new", "-s", id, name, "--focus=false"}, opts...)
-	}
-	args = append(append(args, "--"), argv...)
-	if out, err := runCmd(bin, args...); err != nil {
-		return fmt.Errorf("rex %s: %w: %s", args[0], err, out)
-	}
-	return nil
-}
-
-// viewerCmd is the agentproxy binary a frontend server (hc, Rex) runs. Those
-// servers have their own PATH, so prefer the absolute path of this binary.
-func viewerCmd(self string) string {
-	if self != "" {
-		return self
-	}
-	return "agentproxy"
-}
-
-// attachArgv is the viewer command line. When the daemon uses a non-default
-// home or socket, it passes the socket on, so the viewer finds this daemon.
-func attachArgv(cmd, name string) []string {
-	argv := []string{cmd, "attach", name}
-	if os.Getenv("AGENTPROXY_SOCK") != "" || os.Getenv("AGENTPROXY_HOME") != "" {
-		if runtime.GOOS == "windows" { // no env(1) there
-			return []string{cmd, "attach", "--sock", sockPath(), name}
+	layout := map[string]any{"block": map[string]any{
+		"flavor": rexShellFlavor,
+		"label":  rexBlockLabel(info.ID),
+		"options": map[string]any{
+			"command": attachArgv(viewerCmd(self), sock, info.ID),
+			"shell":   "none",
+			"cwd":     info.Cwd,
+		},
+	}}
+	if sid == "" {
+		req, _ := json.Marshal(map[string]any{"label": session,
+			"initial_windows": []any{map[string]any{"window_label": info.Name, "layout": layout}}})
+		if out, err := runCmd(bin, "api", "call", "session.create", string(req)); err != nil {
+			return "", fmt.Errorf("rex session.create: %w: %s", err, strings.TrimSpace(string(out)))
 		}
-		argv = append([]string{"env", "AGENTPROXY_SOCK=" + sockPath()}, argv...)
+		return "created", nil
 	}
-	return argv
+	blocks, err := rexFindBlocks(bin, sid, rexBlockLabel(info.ID))
+	if err != nil {
+		return "", err
+	}
+	for _, b := range blocks {
+		state, err := rexBlockState(bin, sid, b)
+		if err != nil {
+			return "", err
+		}
+		switch state {
+		case "gone": // closed since the window list
+		case "dead":
+			req, _ := json.Marshal(map[string]any{"block_id": b})
+			if out, err := runCmd(bin, "api", "call", "-s", sid, "block.close", string(req)); err != nil {
+				log.Printf("rex block.close %s: %v: %s", b, err, out)
+			}
+		default: // live, or still starting
+			if !focus {
+				return "exists", nil
+			}
+			req, _ := json.Marshal(map[string]any{"block_id": b})
+			if out, err := runCmd(bin, "api", "call", "-s", sid, "session.focus_block", string(req)); err != nil {
+				return "", fmt.Errorf("rex session.focus_block: %w: %s", err, strings.TrimSpace(string(out)))
+			}
+			return "focused", nil
+		}
+	}
+	req, _ := json.Marshal(map[string]any{"window_label": info.Name, "focus": focus, "layout": layout})
+	if out, err := runCmd(bin, "api", "call", "-s", sid, "session.new_window", string(req)); err != nil {
+		return "", fmt.Errorf("rex session.new_window: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return "created", nil
+}
+
+// rexFindBlocks returns the IDs of the blocks with this label in a session.
+func rexFindBlocks(bin, sid, label string) ([]string, error) {
+	out, err := runOut(bin, "window", "ls", "-s", sid, "--json")
+	if err != nil {
+		return nil, fmt.Errorf("rex window ls: %w", errDetail(err))
+	}
+	var v struct {
+		Windows []struct {
+			Layers []struct {
+				Blocks []struct {
+					ID    string `json:"block_id"`
+					Label string `json:"label"`
+				} `json:"blocks"`
+			} `json:"layers"`
+		} `json:"windows"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return nil, fmt.Errorf("rex window ls: bad JSON: %v", err)
+	}
+	var ids []string
+	for _, w := range v.Windows {
+		for _, l := range w.Layers {
+			for _, b := range l.Blocks {
+				if b.Label == label {
+					ids = append(ids, b.ID)
+				}
+			}
+		}
+	}
+	return ids, nil
+}
+
+// rexBlockState classifies a terminal block from a good process reply:
+// "live" (a running child), "dead" (no child but a last_exit) or "starting"
+// (neither). A block Rex reports as not found is "gone". Any other probe
+// failure is an error.
+func rexBlockState(bin, sid, block string) (string, error) {
+	req, _ := json.Marshal(map[string]any{"block_id": block, "args": map[string]any{}})
+	out, err := runOut(bin, "api", "call", "-s", sid, "com.superlogical.terminal.process", string(req))
+	if err != nil {
+		err = errDetail(err)
+		if msg := err.Error(); strings.Contains(msg, "block not found") || strings.Contains(msg, "code=not_found") {
+			return "gone", nil
+		}
+		return "", fmt.Errorf("rex terminal.process %s: %w", block, err)
+	}
+	var p struct {
+		Child    json.RawMessage `json:"child"`
+		LastExit json.RawMessage `json:"last_exit"`
+	}
+	if t := bytes.TrimSpace(out); len(t) == 0 || t[0] != '{' {
+		return "", fmt.Errorf("rex terminal.process %s: no reply object: %s", block, t)
+	}
+	if err := json.Unmarshal(out, &p); err != nil {
+		return "", fmt.Errorf("rex terminal.process %s: bad JSON: %v", block, err)
+	}
+	present := func(r json.RawMessage) bool { return len(r) > 0 && string(r) != "null" }
+	switch {
+	case present(p.Child):
+		return "live", nil
+	case present(p.LastExit):
+		return "dead", nil
+	}
+	return "starting", nil
+}
+
+// ---------- herdr ----------
+
+// herdrOpen creates a herdr tab whose root pane runs the viewer. herdr has
+// no label lookup, so this is not idempotent.
+//
+//	herdr tab create --label NAME --cwd DIR [--focus|--no-focus]  → .result.root_pane.pane_id
+//	herdr pane run <pane_id> "agentproxy attach --sock S ID"
+//
+// herdrSock, when set, is the caller's HERDR_SOCKET_PATH: both commands run
+// with it, so the tab lands in the caller's herdr session.
+func herdrOpen(bin, self, sock string, herdrSock *string, info *SessionInfo, focus bool) (string, error) {
+	if bin == "" {
+		bin = herdrBin()
+	}
+	herdrMu.Lock()
+	defer herdrMu.Unlock()
+	args := []string{"tab", "create", "--label", info.Name}
+	if info.Cwd != "" {
+		args = append(args, "--cwd", info.Cwd)
+	}
+	if focus {
+		args = append(args, "--focus")
+	} else {
+		args = append(args, "--no-focus")
+	}
+	var env []string
+	switch {
+	case herdrSock == nil: // old client: the daemon's own environment
+	case *herdrSock == "":
+		env = []string{"-HERDR_SOCKET_PATH"} // caller has none: herdr's default
+	default:
+		env = []string{"HERDR_SOCKET_PATH=" + *herdrSock}
+	}
+	out, err := runEnv(env, true, bin, args...)
+	if err != nil {
+		return "", fmt.Errorf("%s %s: %w", bin, strings.Join(args, " "), errDetail(err))
+	}
+	pane := findPaneID(out)
+	if pane == "" {
+		return "", fmt.Errorf("could not find pane_id in herdr output: %s", out)
+	}
+	if out, err := runEnv(env, false, bin, "pane", "run", pane, shellJoin(attachArgv(attachCmdName(self), sock, info.ID))); err != nil {
+		return "", fmt.Errorf("herdr pane run: %w: %s", err, out)
+	}
+	return "created", nil
 }
 
 func herdrBin() string {
@@ -182,12 +470,12 @@ func herdrBin() string {
 }
 
 // attachCmdName prefers the bare command name when agentproxy is on PATH, so
-// herdr's resume command ("first word must be a plain command on PATH") works.
+// herdr's resume command ("first word must be a plain command") works.
 func attachCmdName(self string) string {
 	if p, err := exec.LookPath("agentproxy"); err == nil && p != "" {
 		return "agentproxy"
 	}
-	return self
+	return viewerCmd(self)
 }
 
 // findPaneID returns .result.root_pane.pane_id, else the first "pane_id" anywhere.
@@ -229,79 +517,9 @@ func findPaneID(b []byte) string {
 	return walk(v)
 }
 
-// ---------- status reporting from inside a herdr pane / hc terminal ----------
-
-// statusReporter is used by `agentproxy attach`. herdr can't see the agent
-// process (the pane's foreground process is agentproxy), so we report state
-// through herdr's integration API and herdr-core's OSC 7501.
-type statusReporter struct {
-	herdrPane string
-	herdrBin  string
-	hc        bool
-	agent     string
-	session   string
-	self      string
-	sentFirst bool
-	last      string
-}
-
-func newStatusReporter(session, self string, forceOSC bool) *statusReporter {
-	r := &statusReporter{session: session, self: self}
-	if os.Getenv("HERDR_ENV") == "1" && os.Getenv("HERDR_PANE_ID") != "" {
-		r.herdrPane = os.Getenv("HERDR_PANE_ID")
-		r.herdrBin = herdrBin()
-	}
-	r.hc = forceOSC || os.Getenv("HC_TERMINAL_ID") != ""
-	return r
-}
-
-func (r *statusReporter) active() bool { return r.herdrPane != "" || r.hc }
-
-func (r *statusReporter) report(agent, status string) {
-	if agent != "" {
-		r.agent = agent
-	}
-	if status == r.last || r.agent == "" {
-		return
-	}
-	r.last = status
-	state := status
-	switch status {
-	case "working", "idle", "blocked":
-	default:
-		state = "unknown"
-	}
-	if r.hc {
-		// herdr-core Program Status Protocol
-		fmt.Fprintf(os.Stdout, "\x1b]7501;state=%s:app=%s\x1b\\", state, r.agent)
-	}
-	if r.herdrPane != "" {
-		args := []string{"pane", "report-agent", r.herdrPane,
-			"--source", "agentproxy", "--agent", r.agent, "--state", state,
-			"--seq", strconv.FormatInt(time.Now().UnixMilli(), 10)}
-		if !r.sentFirst {
-			// resume command lets herdr re-attach after a restore
-			args = append(append(args, "--"), attachArgv(attachCmdName(r.self), r.session)...)
-		}
-		go func(args []string) {
-			if out, err := exec.Command(r.herdrBin, args...).CombinedOutput(); err != nil {
-				debugf("herdr report-agent: %v: %s", err, out)
-			}
-		}(args)
-		r.sentFirst = true
-	}
-}
-
-func (r *statusReporter) release() {
-	if r.herdrPane == "" || r.agent == "" {
-		return
-	}
-	_ = exec.Command(r.herdrBin, "pane", "release-agent", r.herdrPane, "--source", "agentproxy", "--agent", r.agent,
-		"--seq", strconv.FormatInt(time.Now().UnixMilli(), 10)).Run()
-}
-
 func errDetail(err error) error {
-	if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && len(ee.Stderr) > 0 {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(ee.Stderr)))
 	}
 	return err
@@ -312,4 +530,19 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func shellJoin(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		parts[i] = shellQuote(a)
+	}
+	return strings.Join(parts, " ")
+}
+
+// runTimeout runs a host CLI with a time limit. Tests replace it.
+var runTimeout = func(d time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }

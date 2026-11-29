@@ -46,7 +46,7 @@ daemon:
 sessions:
   agentproxy run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
   agentproxy spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
-  agentproxy attach [--passive] [--replay BYTES] [--sock P] NAME                 attach (Ctrl-\ detaches)
+  agentproxy attach [--passive] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
   agentproxy ls [--json]
   agentproxy send NAME [--submit] [--keys enter,esc] [TEXT...]
   agentproxy text NAME [--lines 50]
@@ -54,7 +54,8 @@ sessions:
   agentproxy kill NAME | rm NAME
 
 integration:
-  agentproxy herdr-open NAME            open NAME in a new herdr tab
+  agentproxy open NAME|ID --in hc,rex,herdr   open a session in hosts (exists/focused if it is open)
+  agentproxy herdr-open NAME            same as: open NAME --in herdr
   agentproxy pick [--herdr]             interactive picker (used by the herdr plugin popup)
   agentproxy token                      print the HTTP API token (for Rex)
 `)
@@ -152,6 +153,8 @@ func main() {
 		err = cmdWait(args)
 	case "kill", "rm":
 		err = cmdKill(cmd, args)
+	case "open":
+		err = cmdOpen(args)
 	case "herdr-open":
 		err = cmdHerdrOpen(args)
 	case "pick":
@@ -211,10 +214,11 @@ func cmdServe(args []string) error {
 	if *rexToken == "" {
 		*rexToken = token
 	}
-	m := NewManager(Config{Scrollback: *scroll, IdleAfter: *idle, Mirror: *mirror, HerdrBin: *herdr, HCBin: *hc, RexBin: *rexBin, RexSession: *rexSession, Self: selfPath()})
+	// Viewers run in the session's cwd, so the socket they get must be absolute.
+	sp := absSockPath()
+	m := NewManager(Config{Scrollback: *scroll, IdleAfter: *idle, Mirror: *mirror, HerdrBin: *herdr, HCBin: *hc, RexBin: *rexBin, RexSession: *rexSession, Self: selfPath(), Sock: sp})
 	api := &API{m: m, token: token}
 
-	sp := sockPath()
 	if err := checkSockPath(sp); err != nil {
 		return err
 	}
@@ -287,7 +291,7 @@ func ensureDaemon(serveArgs []string) error {
 	if c.alive() {
 		return nil
 	}
-	if err := checkSockPath(sockPath()); err != nil {
+	if err := checkSockPath(absSockPath()); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(homeDir(), 0o700); err != nil {
@@ -335,6 +339,15 @@ func (c *client) alive() bool {
 }
 
 func (c *client) do(method, path string, body, out any) error {
+	_, err := c.doStatus(method, path, body, out)
+	return err
+}
+
+// errRouteNotFound is a 404 from the router itself (an older daemon), not a
+// "no session" error.
+var errRouteNotFound = errors.New("404 page not found")
+
+func (c *client) doStatus(method, path string, body, out any) (int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -343,25 +356,28 @@ func (c *client) do(method, path string, body, out any) error {
 	req, _ := http.NewRequest(method, "http://agentproxy"+path, rd)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("daemon not reachable (%v) — start it with: agentproxy serve --daemon", err)
+		return 0, fmt.Errorf("daemon not reachable (%v) — start it with: agentproxy serve --daemon", err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
 		var e struct{ Error string }
 		if json.Unmarshal(b, &e) == nil && e.Error != "" {
-			return errors.New(e.Error)
+			return resp.StatusCode, errors.New(e.Error)
 		}
-		return fmt.Errorf("%s: %s", resp.Status, b)
+		if resp.StatusCode == http.StatusNotFound && strings.TrimSpace(string(b)) == "404 page not found" {
+			return resp.StatusCode, errRouteNotFound
+		}
+		return resp.StatusCode, fmt.Errorf("%s: %s", resp.Status, b)
 	}
 	if out != nil {
 		if s, ok := out.(*string); ok {
 			*s = string(b)
-			return nil
+			return resp.StatusCode, nil
 		}
-		return json.Unmarshal(b, out)
+		return resp.StatusCode, json.Unmarshal(b, out)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // ---------- CLI commands ----------
@@ -395,6 +411,9 @@ func cmdRun(args []string, attach bool) error {
 	}
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
+	} else {
+		// relative to the caller, not to the daemon's working directory
+		*cwd = absNoClean(expandHome(*cwd))
 	}
 	if err := ensureDaemon(nil); err != nil {
 		return err
@@ -412,7 +431,7 @@ func cmdRun(args []string, attach bool) error {
 		fmt.Println(string(b))
 		return nil
 	}
-	return attachSession(info.Name, 0, false, true, false)
+	return attachSession(info.ID, 0, false, true, false)
 }
 
 type multiFlag []string
@@ -509,13 +528,14 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 			restore = r
 		}
 	}
-	rep := newStatusReporter(name, selfPath(), osc)
+	out := bufio.NewWriterSize(os.Stdout, 64*1024)
+	rep := newStatusReporter(name, selfPath(), absSockPath(), osc, out)
 	// exitMu makes the first exit win: after a detach closes the WebSocket,
 	// the output loop must not exit first with "connection closed".
 	var exitMu sync.Mutex
 	exitLocked := func(msg string, code int) {
 		restore()
-		rep.release()
+		rep.finish()
 		if msg != "" {
 			fmt.Fprintf(os.Stderr, "\r\n[agentproxy] %s\r\n", msg)
 		}
@@ -566,7 +586,6 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 		}
 	}()
 
-	out := bufio.NewWriterSize(os.Stdout, 64*1024)
 	for {
 		op, data, err := wc.ReadMessage()
 		if err != nil {
@@ -575,35 +594,39 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 		}
 		switch op {
 		case ws.OpBin:
-			out.Write(data)
-			out.Flush()
+			rep.write(data)
 		case ws.OpText:
-			var m struct {
-				Type, Status, Agent string
-				Code                int
-				Session             *SessionInfo
-			}
-			if json.Unmarshal(data, &m) != nil {
-				continue
-			}
-			switch m.Type {
-			case "hello":
-				if m.Session != nil && rep.active() {
-					rep.agent = m.Session.Agent
+			if m := parseServerMsg(data); m != nil {
+				switch m.Type {
+				case "hello":
+					rep.onHello(m.Session)
+				case "status":
+					rep.onStatus(m.Agent, m.Status, m.Source, m.OSC)
+				case "exit":
+					out.Flush()
+					finish(fmt.Sprintf("%s exited (code %d)", name, m.Code), m.Code)
+				case "overflow":
+					out.Flush()
+					finish("terminal too slow, dropped; reattach with: agentproxy attach "+rep.sessionID, 1)
 				}
-			case "status":
-				if rep.active() {
-					rep.report(m.Agent, m.Status)
-				}
-			case "exit":
-				out.Flush()
-				finish(fmt.Sprintf("%s exited (code %d)", name, m.Code), m.Code)
-			case "overflow":
-				out.Flush()
-				finish("terminal too slow, dropped; reattach with: agentproxy attach "+name, 1)
 			}
 		}
 	}
+}
+
+// serverMsg is a JSON control message from the attach WebSocket.
+type serverMsg struct {
+	Type, Status, Agent, Source, OSC string
+	Code                             int
+	Session                          *SessionInfo
+}
+
+func parseServerMsg(b []byte) *serverMsg {
+	var m serverMsg
+	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	return &m
 }
 
 func cmdLs(args []string) error {
@@ -714,15 +737,92 @@ func cmdKill(cmd string, args []string) error {
 	return newClient().do("POST", "/v1/sessions/"+url.PathEscape(args[0])+"/kill", Cmd{}, nil)
 }
 
+func cmdOpen(args []string) error {
+	fl, pos := splitFlags(args, map[string]bool{"json": true})
+	fs := flag.NewFlagSet("open", flag.ExitOnError)
+	in := fs.String("in", "", "hosts: hc, rex, herdr (comma-separated)")
+	asJSON := fs.Bool("json", false, "JSON output")
+	_ = fs.Parse(fl)
+	if len(pos) != 1 || *in == "" {
+		return errors.New("usage: agentproxy open NAME|ID --in hc,rex,herdr")
+	}
+	res, err := openInDaemon(pos[0], splitTargets(*in), true)
+	if errors.Is(err, errOldDaemon) {
+		return errors.New("daemon too old: restart it (agentproxy serve --daemon after stopping the old one)")
+	}
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+	}
+	failed := false
+	for _, r := range res {
+		if r.Error != "" {
+			failed = true
+			fmt.Fprintf(os.Stderr, "%s: error: %s\n", r.Target, r.Error)
+		} else if !*asJSON {
+			fmt.Printf("%s: %s\n", r.Target, r.Action)
+		}
+	}
+	if failed {
+		return errors.New("open failed")
+	}
+	return nil
+}
+
+var errOldDaemon = errors.New("daemon has no open endpoint")
+
+// openInDaemon asks the daemon to open a session in hosts. The daemon runs
+// the host CLIs, so its --hc-bin, --rex-bin, --rex-session and --herdr-bin
+// apply.
+func openInDaemon(key string, targets []string, focus bool) ([]OpenResult, error) {
+	var res []OpenResult
+	req := map[string]any{"targets": targets, "focus": focus}
+	for _, t := range targets {
+		// a herdr tab must land in the caller's herdr session, not the daemon's
+		// sent even when empty: an unset caller socket means herdr's default,
+		// not the daemon's own HERDR_SOCKET_PATH
+		if t == "herdr" {
+			req["herdr_socket"] = os.Getenv("HERDR_SOCKET_PATH")
+		}
+	}
+	code, err := newClient().doStatus("POST", "/v1/sessions/"+url.PathEscape(key)+"/open", req, &res)
+	if code == http.StatusNotFound && errors.Is(err, errRouteNotFound) {
+		return nil, errOldDaemon
+	}
+	return res, err
+}
+
 func cmdHerdrOpen(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: agentproxy herdr-open NAME")
 	}
-	var info SessionInfo
-	if err := newClient().do("GET", "/v1/sessions/"+url.PathEscape(args[0]), nil, &info); err != nil {
+	return openHerdr(args[0])
+}
+
+// openHerdr is `open --in herdr`. An older daemon has no open endpoint;
+// then it falls back to the old local path.
+func openHerdr(key string) error {
+	res, err := openInDaemon(key, []string{"herdr"}, true)
+	if errors.Is(err, errOldDaemon) {
+		var info SessionInfo
+		if err := newClient().do("GET", "/v1/sessions/"+url.PathEscape(key), nil, &info); err != nil {
+			return err
+		}
+		_, err = herdrOpen("", selfPath(), absSockPath(), nil, &info, true)
 		return err
 	}
-	return herdrOpen("", selfPath(), info.Name, info.Cwd, true)
+	if err != nil {
+		return err
+	}
+	for _, r := range res {
+		if r.Error != "" {
+			return errors.New(r.Error)
+		}
+	}
+	return nil
 }
 
 func cmdPick(args []string) error {
@@ -752,7 +852,7 @@ func cmdPick(args []string) error {
 	}
 	s := list[n-1]
 	if *toHerdr {
-		return herdrOpen("", selfPath(), s.Name, s.Cwd, true)
+		return openHerdr(s.ID)
 	}
-	return attachSession(s.Name, 64*1024, false, true, false)
+	return attachSession(s.ID, 64*1024, false, true, false)
 }

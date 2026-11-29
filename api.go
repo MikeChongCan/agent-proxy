@@ -55,6 +55,10 @@ func (m *Manager) Exec(c Cmd) (any, error) {
 	case "wait":
 		to := time.Duration(c.TimeoutMs) * time.Millisecond
 		return m.Wait(c.ID, c.Until, to)
+	case "open":
+		// open launches host programs, so it is served only on the unix
+		// socket (POST /v1/sessions/{id}/open), never on /v1/rpc or the uplink.
+		return nil, errors.New("open is only served on the unix socket")
 	}
 	s, err := m.Get(c.ID)
 	if err != nil {
@@ -94,6 +98,31 @@ func (m *Manager) Exec(c Cmd) (any, error) {
 		return map[string]any{"data_b64": base64.StdEncoding.EncodeToString(s.Replay(n)), "offset_end": info.Bytes}, nil
 	}
 	return nil, fmt.Errorf("unknown command type %q", c.Type)
+}
+
+// inputBytes validates an input command and returns the bytes it writes,
+// in order: data_b64, text, keys, then Enter if submit.
+func inputBytes(c Cmd) ([]byte, error) {
+	var b []byte
+	if c.DataB64 != "" {
+		d, err := base64.StdEncoding.DecodeString(c.DataB64)
+		if err != nil {
+			return nil, fmt.Errorf("data_b64: %w", err)
+		}
+		b = append(b, d...)
+	}
+	b = append(b, c.Text...)
+	for _, k := range c.Keys {
+		kb, err := keyBytes(k)
+		if err != nil {
+			return nil, err
+		}
+		b = append(b, kb...)
+	}
+	if c.Submit {
+		b = append(b, '\r')
+	}
+	return b, nil
 }
 
 func parseSignal(n string) (syscall.Signal, error) {
@@ -213,6 +242,10 @@ func (a *API) Handler(requireToken bool) http.Handler {
 		w.Write(s.Replay(qint(r, "bytes", 64*1024)))
 	})
 	mux.HandleFunc("GET /v1/sessions/{id}/attach", a.attach)
+	if !requireToken {
+		// unix socket only: it launches host programs (hc, rex, herdr)
+		mux.HandleFunc("POST /v1/sessions/{id}/open", a.open)
+	}
 	mux.HandleFunc("GET /v1/events", a.events)
 	mux.HandleFunc("POST /v1/rpc", func(w http.ResponseWriter, r *http.Request) {
 		var c Cmd
@@ -256,7 +289,7 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passive := r.URL.Query().Get("passive") == "1"
-	snap, sb, aerr := s.Attach(qint(r, "replay", 64*1024))
+	snap, sb, st, aerr := s.Attach(qint(r, "replay", 64*1024), passive, uint16(qint(r, "cols", 0)), uint16(qint(r, "rows", 0)))
 	hello, _ := json.Marshal(map[string]any{"type": "hello", "session": s.Info()})
 	_ = conn.WriteText(hello)
 	if len(snap) > 0 {
@@ -269,8 +302,13 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 		conn.Close(1000, "exited")
 		return
 	}
-	if !passive {
-		_ = s.Resize(uint16(qint(r, "cols", 0)), uint16(qint(r, "rows", 0)), true)
+	// The initial status comes after the replay and before any live byte.
+	_ = conn.WriteText(statusJSON(st, s.Agent))
+	if !sb.passive {
+		// Elect in the background: an input write that holds sizeMu can
+		// block while the child does not read, and the output pump below
+		// must start anyway. A passive viewer never changes the owner.
+		go s.attached(sb)
 	}
 
 	readerDone := make(chan struct{})
@@ -284,7 +322,7 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 			}
 			switch op {
 			case ws.OpBin:
-				if s.Write(data) != nil {
+				if s.InputFrom(sb, !isTerminalReply(data), func() error { return s.Write(data) }) != nil {
 					return
 				}
 			case ws.OpText:
@@ -294,25 +332,24 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 				}
 				switch c.Type {
 				case "resize":
-					if !passive {
-						_ = s.Resize(c.Cols, c.Rows, false)
-					}
+					s.ResizeFrom(sb, c.Cols, c.Rows)
 				case "input":
 					c.ID = s.ID
-					_, _ = a.m.Exec(c)
+					b, err := inputBytes(c)
+					if err != nil || len(b) == 0 {
+						continue // invalid or empty: no write, no ownership change
+					}
+					_ = s.InputFrom(sb, !isTerminalReply(b), func() error { _, err := a.m.Exec(c); return err })
 				}
 			}
 		}
 	}()
 
-	st := s.Info().Status
-	msg, _ := json.Marshal(map[string]any{"type": "status", "status": st, "agent": s.Agent})
-	_ = conn.WriteText(msg)
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
 	for {
 		select {
-		case data, ok := <-sb.ch:
+		case m, ok := <-sb.ch:
 			if !ok {
 				select {
 				case <-readerDone:
@@ -332,18 +369,60 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			if conn.WriteBinary(data) != nil {
+			if m.status != nil {
+				_ = conn.WriteText(statusJSON(*m.status, s.Agent))
+				continue
+			}
+			if conn.WriteBinary(m.data) != nil {
 				s.Detach(sb)
 				conn.Close(1011, "")
 				return
 			}
-		case st := <-sb.status:
-			msg, _ := json.Marshal(map[string]any{"type": "status", "status": st, "agent": s.Agent})
-			_ = conn.WriteText(msg)
 		case <-ping.C:
 			_ = conn.Ping()
 		}
 	}
+}
+
+// statusJSON is the attach "status" message. source and osc are additions:
+// an old client ignores them, and a new client treats a missing source as
+// heuristic.
+func statusJSON(st statusMsg, agent string) []byte {
+	m := map[string]any{"type": "status", "status": st.Status, "agent": agent, "source": st.Source}
+	if st.OSC != "" {
+		m["osc"] = st.OSC
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// open opens a session in hosts: {"targets":["hc","rex"],"focus":true}.
+func (a *API) open(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Targets []string `json:"targets"`
+		Focus   *bool    `json:"focus"`
+		// the caller's HERDR_SOCKET_PATH, used for the herdr target only
+		HerdrSocket *string `json:"herdr_socket,omitempty"` // nil = old client: daemon's own
+	}
+	if err := decode(r, &req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(req.Targets) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "open: no targets (use hc, rex or herdr)"})
+		return
+	}
+	s, err := a.m.Get(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 404, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.Info().Exited {
+		writeJSON(w, 400, map[string]string{"error": "session " + s.Name + " has exited"})
+		return
+	}
+	focus := req.Focus == nil || *req.Focus
+	writeJSON(w, 200, a.m.OpenWith(s, req.Targets, focus, req.HerdrSocket))
 }
 
 // events: Server-Sent Events stream of lifecycle + status changes.

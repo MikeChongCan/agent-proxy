@@ -79,7 +79,39 @@ agentproxy wait rev --until idle --timeout 15m
 agentproxy text rev --lines 40               # plain-text tail (ANSI stripped)
 agentproxy send rev --keys esc               # keys: enter esc tab up down ctrl+c shift+tab …
 agentproxy kill rev ; agentproxy rm rev
+agentproxy open rev --in hc,rex              # open in hosts; an open view gives exists / focused
 ```
+
+Session names are 1–32 characters of `a-z 0-9 - _` and start with a letter or digit (the
+rule hc uses). A name shaped like a session ID (`s` + 10 hex digits) is rejected. Without
+`--name`, agentproxy makes one from the command, like `claude-1`. Every command takes a
+name or an ID.
+
+## Open a session in a host (`open`)
+
+```sh
+agentproxy open rev --in hc,rex,herdr
+```
+
+`open` runs in the daemon, so the daemon's `--hc-bin`, `--rex-bin`, `--rex-session` and
+`--herdr-bin` apply. It is served only on the unix socket, never on the TCP API, `/v1/rpc`
+or the Rex uplink, because it starts host programs. It prints one line per host:
+
+* `created`: a new view.
+* `exists`: a live view of this session is open (hc has no focus command; Rex with focus off).
+* `focused`: Rex had a live view and focused its window.
+
+hc and Rex find a view by the session ID (hc label `agentproxy.session=<id>`, Rex block
+label `agentproxy:<id>`), so `open` twice does not make a second view. herdr has no label
+lookup, so `open --in herdr` always makes a new tab. `herdr-open NAME` is the same as
+`open NAME --in herdr`. The tab opens in the caller's herdr session (`HERDR_SOCKET_PATH`
+is sent to the daemon). Exited sessions are rejected. If the running daemon is older and
+has no `open`, restart it (`herdr-open` and `pick --herdr` then fall back to the old way).
+
+Every view runs `/abs/path/agentproxy attach --sock <daemon socket> <session id>`, so a
+view never binds to a name that a new session reused, and never to another daemon.
+Closing a view only detaches. Only `kill`, `rm` or the program's exit ends a session, and
+then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the block.
 
 ## herdr (TUI / desktop) integration
 
@@ -91,7 +123,8 @@ herdr plugin link /path/to/agentproxy/herdr-plugin     # dev
 ```
 
 * `[[startup]]` starts the daemon with `--mirror herdr`, so **any session Rex starts appears
-  as a new herdr tab automatically**.
+  as a new herdr tab automatically**. The plugin's own "new" actions focus the new tab;
+  other mirrors do not.
 * Actions: *new Claude Code session*, *new Codex session*, *new shared shell* (bind with
   `[[keys.command]] type = "plugin_action" command = "agentproxy.new-claude"`).
 * Popup pane `sessions`: `herdr plugin pane open --plugin agentproxy --entrypoint sessions`.
@@ -106,22 +139,35 @@ herdr plugin link /path/to/agentproxy/herdr-plugin     # dev
 reports for it via herdr's integration API:
 
 ```
-herdr pane report-agent $HERDR_PANE_ID --source agentproxy --agent claude --state working|idle|blocked --seq N -- agentproxy attach NAME
-herdr pane release-agent $HERDR_PANE_ID --source agentproxy --agent claude      # on detach/exit
+herdr pane report-agent $HERDR_PANE_ID --source agentproxy --agent claude --state working|idle|blocked --seq N -- agentproxy attach --sock S ID
+herdr pane release-agent $HERDR_PANE_ID --source agentproxy --agent claude --seq N    # on detach/exit
 ```
 
-The trailing resume command lets herdr re-attach the pane after a restore.
+One worker sends the calls in order, with one rising `--seq`. Every report carries the
+resume command, which lets herdr re-attach the pane after a restore.
 
 ## herdr-core (`hc`) integration
 
 ```sh
-hc run --bg --name rev agentproxy attach rev        # or start the daemon with --mirror hc
+agentproxy serve --daemon --mirror hc        # every new session opens as an hc terminal
+agentproxy open rev --in hc                  # or open one session on demand
 ```
 
-Inside an hc terminal (`$HC_TERMINAL_ID` set) the attach client emits the Program Status
-Protocol, `ESC]7501;state=working:app=claude ESC\`, so hc / the Herdr app / the mobile app
-show the state. If the agent emits OSC 7501 itself, agentproxy passes it through and also
-treats it as the authoritative status.
+agentproxy runs:
+
+```
+hc ls --json --label agentproxy.session=<id>          # an open view gives "exists"
+hc run --bg --rm --no-parent --outlive-parent --cwd <session cwd> --name <name> \
+  --label agentproxy.session=<id> -- /abs/agentproxy attach --sock <socket> <id>
+```
+
+The terminal is named like the session. If another live hc terminal has that name, it is
+`<name, cut to 20>-<id>`, and if that also clashes, `ap-<id>`. `--no-parent
+--outlive-parent` keeps the view alive when the terminal that started the daemon ends, and
+`--rm` removes it when the session ends. `hc get <name> --json` shows the label and the
+status.
+
+Status in hc and Rex: see [Status](#status).
 
 ## Windows
 
@@ -148,8 +194,9 @@ taskkill /F /IM agentproxy.exe                 # stop the daemon (ends its sessi
 What works: the daemon (`serve --daemon` starts it with no console window; it keeps
 running after you close the terminal or the ssh session), `spawn` / `run`, `send`, `text`,
 `wait`, `kill`, `rm`, the HTTP API with the token, `attach` in Windows Terminal or any
-console (raw VT input, size polled every 250 ms), and `--mirror hc` (herdr-core terminals
-run `agentproxy.exe attach --sock … NAME`).
+console (raw VT input, size polled every 250 ms), and `--mirror hc` / `open --in hc`
+(herdr-core terminals run `agentproxy.exe attach --sock … ID`). If `hc.exe` is not on the
+daemon's `PATH`, pass `--hc-bin`.
 
 Differences from unix:
 
@@ -170,19 +217,47 @@ agentproxy spawn --name test-1 --mirror rex -- claude
 ```
 
 Each session opens as a new window in one Rex session (label `agentproxy`, made on
-first use; change it with `--rex-session` or `AGENTPROXY_REX_SESSION`). The window runs
-`agentproxy attach NAME`, so typing in Rex, hc, herdr or the CLI all goes to the same PTY.
-agentproxy runs:
+first use; change it with `--rex-session` or `AGENTPROXY_REX_SESSION`, a label or a full
+session ID). The window has one terminal block labeled `agentproxy:<id>` that runs the
+viewer, so typing in Rex, hc, herdr or the CLI all goes to the same PTY. A mirror does not
+take focus; `open` does. agentproxy runs:
 
 ```
-rex ls --json
-rex window new -s <session id> NAME --focus=false --shell=none [-c DIR] -- /abs/agentproxy attach NAME
-rex new agentproxy --window NAME --shell=none [-c DIR] -- /abs/agentproxy attach NAME   # first time
+rex ls --json                                    # find the session by label or ID
+rex window ls -s <sid> --json                    # find a block labeled agentproxy:<id>
+rex api call -s <sid> com.superlogical.terminal.process '{"block_id":B,"args":{}}'
+rex api call -s <sid> session.focus_block '{"block_id":B}'      # live view, open
+rex api call -s <sid> block.close '{"block_id":B}'              # dead view (exited, still shown)
+rex api call -s <sid> session.new_window '{"window_label":NAME,"focus":false,"layout":{"block":{
+  "flavor":"com.superlogical.terminal.shell","label":"agentproxy:<id>",
+  "options":{"command":["/abs/agentproxy","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
+rex api call session.create '{"label":"agentproxy","initial_windows":[...]}'   # first time
 ```
 
 Mirrors for hc and Rex use the absolute path of the agentproxy binary, because those
-servers have their own `PATH`. If the daemon uses a custom `AGENTPROXY_HOME` or
-`AGENTPROXY_SOCK`, the viewer gets `AGENTPROXY_SOCK` passed on.
+servers have their own `PATH`. Rex closes a block when its program ends, except after a
+failure in the first 250 ms (so you can read the error).
+
+### Rex actions (Lua)
+
+`rex/agentproxy.lua` (in the repo and in each release archive) adds three Rex actions:
+
+| Action | What it does |
+|---|---|
+| `agentproxy_open` | pick a session, then `agentproxy open <id> --in rex` |
+| `agentproxy_new` | pick Claude Code, Codex or a shell, then `agentproxy spawn --mirror rex -- <cmd>` |
+| `agentproxy_kill` | pick a session, then `agentproxy kill <id>` |
+
+Install: add one line to `~/.config/rex/init.lua`, then run `rex config reload`:
+
+```lua
+dofile("/path/to/agentproxy/rex/agentproxy.lua")
+```
+
+Rex runs programs with its own `PATH`. If it cannot find `agentproxy`, set
+`AGENTPROXY_BIN` for the Rex server. Each action also takes its choice as an argument,
+which skips the picker: `rex do agentproxy_open id=s1a2b3c4d5`,
+`rex do agentproxy_new agent=codex cwd=~/app`, `rex do agentproxy_kill id=s1a2b3c4d5`.
 
 ### Programmatic access (for a Rex server or any script)
 
@@ -240,17 +315,45 @@ Rex → proxy (any command; `req` is echoed back)
 
 Try it without Rex: `go run ./examples/fakerex` then `agentproxy serve --rex ws://127.0.0.1:9000/agents`.
 
+## Status
+
+Live states are `working`, `idle` and `blocked`. `ls` also shows `exited(N)`. The JSON
+`source` field says where the state comes from:
+
+* `heuristic`: `working` while output flows, `idle` after `--idle-after` (1.5 s) of silence.
+* `osc`: the program reports its own state with OSC 7501 (the herdr-core Program Status
+  Protocol), for example Claude Code: `ESC]7501;state=blocked:kind=permission:app=claude-code:msg=<base64>ESC\`.
+  After the first valid record, the program's state wins until it exits.
+
+OSC 7501 states map like this: `working`/`busy`/`running` → `working`;
+`blocked`/`needs_input`/`waiting`/`needs-you`/`error` → `blocked`; `idle`/`done`/`ready` →
+`idle`. A record with another state, or with a `msg` that is not base64 (hc and Rex reject
+it), is ignored.
+
+Inside an hc terminal (`$HC_TERMINAL_ID`) or a Rex block (`$REX_BLOCK`), the attach client
+tells the host the state with OSC 7501, so hc, the Herdr apps and Rex show it
+(`hc get NAME --json`, Rex `com.superlogical.terminal.program_status`):
+
+* `source=heuristic`: it writes `state=<s>:app=<agent>`.
+* `source=osc`: the program's own records (with `kind`, `msg`, `progress`) reach the host
+  in the output. When a view attaches, it writes the last record once.
+
+It writes these only between escape sequences, never inside one, and never `unknown`.
+
 ## Behaviour notes
 
-* **Status** = `working` while output flows, `idle` after `--idle-after` (1.5 s) of silence,
-  `blocked` only when the agent reports it via OSC 7501. Spinner-based TUIs like Claude Code
-  fit this well. `wait --until attention` returns on idle *or* blocked.
-* **Size**: the most recent non-passive client sets the PTY size; attaching nudges a
-  SIGWINCH so full-screen TUIs redraw for the new viewer.
+* **Status**: see [Status](#status). `wait --until attention` returns on idle *or* blocked.
+* **Size** (best effort): the PTY has the size of the last client a person typed in. Before
+  anyone types, it has the size of the last client that attached. Passive clients never set
+  the size. The other views show output made for that size until someone types in them.
+  Replies a terminal sends on its own (cursor position, device attributes, focus in/out,
+  OSC and DCS answers) do not count as typing; arrow keys and all other keys do. Attaching
+  nudges a SIGWINCH so full-screen TUIs redraw. `POST /v1/sessions/{id}/resize` sets the size
+  directly; that size stays until the owner resizes or another client becomes the owner.
 * **`text`** is an approximation (escape codes stripped), not a rendered screen. If Rex needs
   an exact screen, feed the raw stream into a VT emulator on the Rex side.
 * `submit:true` sends the text, waits 80 ms, then sends Enter, so TUIs don't treat it as a paste.
-* Children get `AGENTPROXY_SESSION`, `TERM=xterm-256color` and keep `HERDR_SOCKET_PATH`.
+* Children get `AGENTPROXY_SESSION`, `AGENTPROXY_SESSION_ID`, `TERM=xterm-256color` and keep `HERDR_SOCKET_PATH`.
   herdr pane/plugin variables are stripped so agents don't think they own a herdr pane.
 * Socket path: macOS allows 103 bytes, Linux and Windows 107. `serve` stops with a clear error if
   `AGENTPROXY_SOCK` / `AGENTPROXY_HOME` makes the path longer.
@@ -265,11 +368,13 @@ main.go        CLI, daemon, attach client
 session.go     PTY sessions, scrollback ring, fan-out, status
 api.go         HTTP / WebSocket / SSE API + shared command set
 uplink.go      outbound Rex connection
-herdr.go       herdr / hc / Rex mirroring + status reporting
+herdr.go       open / mirror into hc, Rex and herdr
 platform_*.go  per-OS process start, signals, daemon start, resize watch
 internal/pty   PTY + termios (linux, darwin), ConPTY + console (windows), no cgo
 internal/ws    minimal RFC 6455 WebSocket
+reporter.go    attach client status reporting (OSC 7501, herdr)
 herdr-plugin/  herdr-plugin.toml + scripts
+rex/           Rex Lua actions (agentproxy.lua)
 examples/fakerex  Rex stand-in for testing
 skills/        agent skill (SKILL.md)
 install.sh     release installer (macOS, Linux)

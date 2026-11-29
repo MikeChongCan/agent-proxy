@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -72,7 +75,8 @@ type SessionInfo struct {
 	PID      int       `json:"pid"`
 	Origin   string    `json:"origin,omitempty"`
 	Created  time.Time `json:"created"`
-	Status   string    `json:"status"` // working | idle | blocked | exited
+	Status   string    `json:"status"`           // working | idle | blocked | exited
+	Source   string    `json:"source,omitempty"` // heuristic | osc: where the live status comes from
 	Exited   bool      `json:"exited"`
 	ExitCode int       `json:"exit_code"`
 	Cols     uint16    `json:"cols"`
@@ -93,9 +97,27 @@ type TapMsg struct {
 	Data   []byte
 }
 
+// statusMsg is one status change sent to a subscriber. OSC is the last raw
+// OSC 7501 payload the child sent (without "7501;"), if any.
+type statusMsg struct {
+	Status, Source, OSC string
+}
+
+// subMsg is one item in a subscriber's queue: PTY bytes or a status change.
+// One queue keeps status events in order with the bytes around them.
+type subMsg struct {
+	data   []byte
+	status *statusMsg
+}
+
+// sub is one attached client. passive clients never set the PTY size. The
+// size fields are guarded by Session.mu.
 type sub struct {
-	ch     chan []byte
-	status chan string
+	ch         chan subMsg
+	passive    bool
+	cols, rows uint16
+	attachSeq  uint64
+	typedSeq   uint64
 }
 
 type Session struct {
@@ -104,22 +126,54 @@ type Session struct {
 	Created                      time.Time
 
 	mgr  *Manager
-	proc *ptyProc
+	proc procIO
 	wmu  sync.Mutex
+
+	// sizeMu serializes owner election, PTY resizes, the redraw nudge and
+	// the input write that caused an election. Lock order: sizeMu, then mu.
+	sizeMu sync.Mutex
+
+	// procMu guards proc.Resize against proc.Close at exit. It is never
+	// held across an input write, so exit cannot wait on a blocked write.
+	procMu     sync.Mutex
+	procClosed bool
 
 	mu         sync.Mutex
 	ring       *ring
 	subs       map[*sub]struct{}
 	cols, rows uint16
+	seq        uint64 // monotonic counter for attachSeq / typedSeq
+	owner      *sub   // subscriber whose size the PTY has
 	lastOut    time.Time
 	status     string
-	oscAuth    bool      // agent reports its own status via OSC 7501
-	oscAt      time.Time // last OSC report
+	source     string // heuristic | osc
+	oscAuth    bool   // agent reports its own status via OSC 7501 (sticky)
+	lastOSC    string // last valid raw OSC 7501 payload
 	oscTail    []byte
 	exited     bool
 	exitCode   int
 	readDone   chan struct{}
 	done       chan struct{}
+}
+
+// procIO is the child process on its PTY (ptyProc on each OS). Tests use a fake.
+type procIO interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	Close() error
+	Pid() int
+	Resize(cols, rows uint16) error
+	Signal(sig syscall.Signal) error
+	Wait() int
+}
+
+// startProcess starts the child. Tests replace it.
+var startProcess = func(argv []string, dir string, env []string, cols, rows uint16) (procIO, error) {
+	p, err := startProc(argv, dir, env, cols, rows)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func (s *Session) Info() *SessionInfo {
@@ -132,14 +186,12 @@ func (s *Session) infoLocked() *SessionInfo {
 	pid := s.proc.Pid()
 	return &SessionInfo{
 		ID: s.ID, Name: s.Name, Agent: s.Agent, Cmd: s.Cmd, Cwd: s.Cwd, PID: pid, Origin: s.Origin,
-		Created: s.Created, Status: s.status, Exited: s.exited, ExitCode: s.exitCode,
+		Created: s.Created, Status: s.status, Source: s.source, Exited: s.exited, ExitCode: s.exitCode,
 		Cols: s.cols, Rows: s.rows, Clients: len(s.subs), Bytes: s.ring.total,
 	}
 }
 
 // ---------- output path ----------
-
-var oscStatusRe = regexp.MustCompile(`\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)`)
 
 func (s *Session) readLoop() {
 	defer close(s.readDone)
@@ -162,66 +214,193 @@ func (s *Session) onOutput(data []byte) {
 	off := s.ring.total
 	s.ring.Write(data)
 	s.lastOut = time.Now()
-	s.scanOSCLocked(data)
+	dropped := false
 	for sb := range s.subs {
 		select {
-		case sb.ch <- data:
+		case sb.ch <- subMsg{data: data}:
 		default: // slow consumer: drop it; it can reattach and replay
 			s.dropLocked(sb)
+			dropped = true
 		}
 	}
+	// after the bytes, so a status event follows the record that caused it
+	s.scanOSCLocked(data)
 	s.mu.Unlock()
+	if dropped {
+		// Never wait on sizeMu here: an input write that holds it may be
+		// blocked until the child reads, and the child may wait for us.
+		go s.reelect()
+	}
 	s.mgr.tap(TapMsg{ID: s.ID, Offset: off, Data: data})
 }
 
-// OSC 7501 "Program Status Protocol" (herdr-core): ESC ] 7501 ; state=blocked:app=x ST
+// absNoClean makes a relative path absolute against the working directory.
+// On Unix it does not Clean the result, so ".." follows symlinks the way the
+// OS does. On Windows, filepath.Abs handles "\\work" and "C:work".
+func absNoClean(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if a, err := filepath.Abs(p); err == nil {
+			return a
+		}
+		return p
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd + string(filepath.Separator) + p
+	}
+	return p
+}
+
+// oscTailMax caps the bytes kept between reads for an unfinished sequence.
+const oscTailMax = 4096
+
+// scanOSCLocked finds OSC 7501 "Program Status Protocol" records (herdr-core):
+// ESC ] 7501 ; state=blocked:app=x (BEL | ESC \). A record split between two
+// reads is kept in oscTail: from the last ESC ] with no terminator, or a lone
+// ESC that is the final byte (so a split between ESC and ] or between ESC
+// and \ survives), at most oscTailMax bytes.
 func (s *Session) scanOSCLocked(data []byte) {
-	if len(s.oscTail) == 0 && !containsByte(data, 0x1b) {
+	if len(s.oscTail) == 0 && bytes.IndexByte(data, 0x1b) < 0 {
 		return
 	}
 	b := append(s.oscTail, data...)
-	ms := oscStatusRe.FindAllSubmatchIndex(b, -1)
-	end := 0
-	for _, m := range ms {
-		end = m[1]
-		for _, kv := range strings.Split(string(b[m[2]:m[3]]), ":") {
-			if k, v, ok := strings.Cut(kv, "="); ok && k == "state" {
-				s.oscAuth = true
-				s.oscAt = time.Now()
-				s.setStatusLocked(normalizeState(v))
+	s.oscTail = nil
+	i := 0
+	for {
+		j := bytes.IndexByte(b[i:], 0x1b)
+		if j < 0 {
+			return
+		}
+		j += i
+		if j+1 == len(b) { // lone ESC at the end: wait for the next byte
+			s.oscTail = append([]byte(nil), b[j:]...)
+			return
+		}
+		if b[j+1] != ']' {
+			i = j + 1
+			continue
+		}
+		pEnd, next := -1, -1
+		for k := j + 2; k < len(b); k++ {
+			if b[k] == 0x07 {
+				pEnd, next = k, k+1
+				break
+			}
+			if b[k] == 0x18 || b[k] == 0x1a { // CAN or SUB cancels the sequence
+				next = k + 1
+				break
+			}
+			if b[k] == 0x1b {
+				if k+1 == len(b) {
+					break // ESC of a split ST: incomplete
+				}
+				if b[k+1] == '\\' {
+					pEnd, next = k, k+2
+				} else {
+					next = k // aborted: the ESC starts a new sequence
+				}
+				break
+			}
+		}
+		if next < 0 { // no terminator yet
+			// the payload limit is oscTailMax, as in the viewer; the tail also
+			// holds "ESC ]" and maybe the ESC of a split "ESC \\"
+			if len(b)-j <= oscTailMax+3 {
+				s.oscTail = append([]byte(nil), b[j:]...)
+			}
+			return
+		}
+		if pEnd >= 0 {
+			// same size limit as the viewer's scanner, so both accept the same records
+			if p := b[j+2 : pEnd]; len(p) <= oscTailMax && bytes.HasPrefix(p, []byte("7501;")) {
+				s.onOSC7501Locked(string(p[5:]))
+			}
+		}
+		i = next
+	}
+}
+
+// onOSC7501Locked applies one OSC 7501 payload. A record without a valid
+// state is ignored and does not make the OSC status authoritative. So is a
+// record whose msg is not base64: hc and Rex reject such a record, and
+// agentproxy must not show a state the hosts never see.
+func (s *Session) onOSC7501Locked(payload string) {
+	st, valid := parseOSC7501(payload)
+	if !valid {
+		return
+	}
+	s.oscAuth = true
+	s.lastOSC = payload
+	s.setStatusLocked(st, "osc")
+}
+
+// parseOSC7501 checks one OSC 7501 payload (without "7501;") with the rules
+// hosts use: a known state, and a msg (if any) in base64. It returns the
+// normalized state.
+func parseOSC7501(payload string) (string, bool) {
+	st, valid := "", false
+	for _, kv := range strings.Split(payload, ":") {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "state":
+			st, valid = normalizeState(v)
+		case "msg":
+			if !isBase64(v) {
+				return "", false
 			}
 		}
 	}
-	rest := b[end:]
-	if i := lastIndexByte(rest, 0x1b); i >= 0 && len(rest)-i < 256 {
-		s.oscTail = append([]byte(nil), rest[i:]...)
-	} else {
-		s.oscTail = nil
-	}
+	return st, valid
 }
 
-func normalizeState(v string) string {
+// isBase64 reports whether v is standard base64 (padded or not). The Go
+// decoder skips CR and LF, so they are rejected first.
+func isBase64(v string) bool {
+	if strings.ContainsAny(v, "\r\n") {
+		return false
+	}
+	if _, err := base64.StdEncoding.Strict().DecodeString(v); err == nil {
+		return true
+	}
+	_, err := base64.RawStdEncoding.Strict().DecodeString(v)
+	return err == nil
+}
+
+// normalizeState maps an OSC 7501 state word to working | idle | blocked.
+// ok is false for any other word.
+func normalizeState(v string) (string, bool) {
 	switch strings.ToLower(v) {
 	case "working", "busy", "running":
-		return "working"
-	case "blocked", "needs_input", "waiting", "needs-you":
-		return "blocked"
+		return "working", true
+	case "blocked", "needs_input", "waiting", "needs-you", "error":
+		return "blocked", true // the user must look
 	case "idle", "done", "ready":
-		return "idle"
+		return "idle", true
 	}
-	return "unknown"
+	return "", false
 }
 
-func (s *Session) setStatusLocked(st string) {
-	if s.status == st || s.exited {
+// setStatusLocked records a status and its source and tells subscribers when
+// either one changes.
+func (s *Session) setStatusLocked(st, src string) {
+	if s.exited || (s.status == st && s.source == src) {
 		return
 	}
-	s.status = st
+	s.status, s.source = st, src
+	msg := &statusMsg{Status: st, Source: src, OSC: s.lastOSC}
+	dropped := false
 	for sb := range s.subs {
 		select {
-		case sb.status <- st:
+		case sb.ch <- subMsg{status: msg}:
 		default:
+			s.dropLocked(sb)
+			dropped = true
 		}
+	}
+	if dropped {
+		go s.reelect()
 	}
 	info := s.infoLocked()
 	go s.mgr.emit(Event{Type: "session.status", Session: info})
@@ -231,27 +410,200 @@ func (s *Session) dropLocked(sb *sub) {
 	if _, ok := s.subs[sb]; ok {
 		delete(s.subs, sb)
 		close(sb.ch)
+		if s.owner == sb {
+			s.owner = nil
+		}
 	}
 }
 
-// Attach registers a live subscriber and returns the scrollback tail atomically.
-func (s *Session) Attach(replay int) ([]byte, *sub, error) {
+// Attach registers a live subscriber. Under one lock it captures the
+// scrollback tail and the status snapshot, so live bytes and events queued
+// after it always come after the snapshot.
+func (s *Session) Attach(replay int, passive bool, cols, rows uint16) ([]byte, *sub, statusMsg, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.ring.Tail(replay)
+	st := statusMsg{Status: s.status, Source: s.source, OSC: s.lastOSC}
 	if s.exited {
-		return snap, nil, errExited
+		return snap, nil, st, errExited
 	}
-	sb := &sub{ch: make(chan []byte, 1024), status: make(chan string, 8)}
+	s.seq++
+	sb := &sub{ch: make(chan subMsg, 1024), passive: passive, cols: cols, rows: rows, attachSeq: s.seq}
 	s.subs[sb] = struct{}{}
-	return snap, sb, nil
+	return snap, sb, st, nil
 }
 
+// Detach removes a subscriber and elects a new size owner.
 func (s *Session) Detach(sb *sub) {
 	s.mu.Lock()
 	s.dropLocked(sb)
 	s.mu.Unlock()
+	s.reelect()
 }
+
+// ---------- PTY size owner ----------
+//
+// The PTY size follows the active human (best effort). A candidate is a
+// non-passive subscriber with a size. The owner is the candidate that typed
+// last, or, if no candidate typed, the one that attached last.
+
+func (s *Session) reelect() {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	s.electSized(false, nil)
+}
+
+// electSized picks the owner. It applies the owner's size only when the
+// owner changed or when from (the subscriber that resized) is the owner, so
+// a size set by HTTP POST /resize stays until then. The caller holds sizeMu.
+// nudge forces a redraw (SIGWINCH) when the size does not change.
+func (s *Session) electSized(nudge bool, from *sub) {
+	s.mu.Lock()
+	if s.exited {
+		s.mu.Unlock()
+		return
+	}
+	var typed, attached *sub
+	for sb := range s.subs {
+		if sb.passive || sb.cols == 0 || sb.rows == 0 {
+			continue
+		}
+		if sb.typedSeq > 0 && (typed == nil || sb.typedSeq > typed.typedSeq) {
+			typed = sb
+		}
+		if attached == nil || sb.attachSeq > attached.attachSeq {
+			attached = sb
+		}
+	}
+	owner := typed
+	if owner == nil {
+		owner = attached
+	}
+	prev := s.owner
+	s.owner = owner
+	if owner == nil {
+		s.mu.Unlock()
+		return
+	}
+	cols, rows := s.cols, s.rows
+	if owner != prev || owner == from {
+		cols, rows = owner.cols, owner.rows
+	}
+	same := s.cols == cols && s.rows == rows
+	s.cols, s.rows = cols, rows
+	s.mu.Unlock()
+	if same && !nudge {
+		return
+	}
+	if same && rows > 2 {
+		_ = s.resizeProc(cols, rows-1)
+		time.Sleep(30 * time.Millisecond)
+	}
+	_ = s.resizeProc(cols, rows)
+}
+
+// resizeProc resizes the PTY unless the session has exited.
+func (s *Session) resizeProc(cols, rows uint16) error {
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
+	if s.procClosed {
+		return errExited
+	}
+	return s.proc.Resize(cols, rows)
+}
+
+// attached elects after a new subscriber joined. A non-passive attach
+// nudges a redraw, so full-screen TUIs repaint for the new viewer.
+func (s *Session) attached(sb *sub) {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	s.electSized(!sb.passive, nil)
+}
+
+// ResizeFrom stores a subscriber's terminal size. Only the owner's size is
+// applied; a non-owner's size is applied when it becomes the owner.
+func (s *Session) ResizeFrom(sb *sub, cols, rows uint16) {
+	if sb.passive || cols == 0 || rows == 0 {
+		return
+	}
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	s.mu.Lock()
+	sb.cols, sb.rows = cols, rows
+	s.mu.Unlock()
+	s.electSized(false, sb)
+}
+
+// InputFrom writes a subscriber's input. Human input makes the subscriber
+// the owner, and its size is applied before its bytes are written.
+func (s *Session) InputFrom(sb *sub, human bool, write func() error) error {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	if human && !sb.passive {
+		s.mu.Lock()
+		s.seq++
+		sb.typedSeq = s.seq
+		s.mu.Unlock()
+		s.electSized(false, nil)
+	}
+	return write()
+}
+
+// isTerminalReply reports whether p holds only replies a terminal sends on
+// its own (not keys a person typed): CPR ESC[n;mR, DA ESC[?…c / ESC[>…c,
+// DSR ESC[…n, focus ESC[I / ESC[O, OSC ESC]…(BEL|ESC\), DCS ESCP…ESC\.
+// It is a best-effort heuristic.
+func isTerminalReply(p []byte) bool {
+	if len(p) == 0 {
+		return false
+	}
+	for i := 0; i < len(p); {
+		if p[i] != 0x1b || i+1 >= len(p) {
+			return false
+		}
+		switch p[i+1] {
+		case '[':
+			j := i + 2
+			for j < len(p) && p[j] >= 0x30 && p[j] <= 0x3f {
+				j++
+			}
+			if j >= len(p) {
+				return false
+			}
+			params, final := string(p[i+2:j]), p[j]
+			switch {
+			case final == 'R' && cprRe.MatchString(params):
+			case final == 'c' && (strings.HasPrefix(params, "?") || strings.HasPrefix(params, ">")):
+			case final == 'n' && params != "":
+			case (final == 'I' || final == 'O') && params == "":
+			default:
+				return false
+			}
+			i = j + 1
+		case ']', 'P':
+			j, end := i+2, -1
+			for ; j < len(p); j++ {
+				if p[i+1] == ']' && p[j] == 0x07 {
+					end = j + 1
+					break
+				}
+				if p[j] == 0x1b && j+1 < len(p) && p[j+1] == '\\' {
+					end = j + 2
+					break
+				}
+			}
+			if end < 0 {
+				return false
+			}
+			i = end
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+var cprRe = regexp.MustCompile(`^[0-9]+;[0-9]+$`)
 
 // ---------- input / control ----------
 
@@ -300,20 +652,28 @@ func (s *Session) SendInput(data []byte, text string, keys []string, submit bool
 	return nil
 }
 
+// Resize sets the PTY size directly (HTTP POST /resize, an API client with
+// no subscriber). It does not change the size owner.
 func (s *Session) Resize(cols, rows uint16, nudge bool) error {
 	if cols == 0 || rows == 0 {
 		return nil
 	}
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
 	s.mu.Lock()
+	if s.exited {
+		s.mu.Unlock()
+		return errExited
+	}
 	same := s.cols == cols && s.rows == rows
 	s.cols, s.rows = cols, rows
 	s.mu.Unlock()
 	if same && nudge && rows > 2 {
 		// force a SIGWINCH so full-screen TUIs redraw for the new viewer
-		_ = s.proc.Resize(cols, rows-1)
+		_ = s.resizeProc(cols, rows-1)
 		time.Sleep(30 * time.Millisecond)
 	}
-	return s.proc.Resize(cols, rows)
+	return s.resizeProc(cols, rows)
 }
 
 func (s *Session) Signal(sig syscall.Signal) error { return s.proc.Signal(sig) }
@@ -346,7 +706,10 @@ func (s *Session) waitLoop() {
 	}
 	info := s.infoLocked()
 	s.mu.Unlock()
+	s.procMu.Lock() // no resize after Close
+	s.procClosed = true
 	_ = s.proc.Close()
+	s.procMu.Unlock()
 	close(s.done)
 	log.Printf("session %s (%s) exited code=%d", s.Name, s.ID, code)
 	s.mgr.emit(Event{Type: "session.exited", Session: info})
@@ -387,6 +750,7 @@ type Config struct {
 	RexBin     string
 	RexSession string
 	Self       string
+	Sock       string // the daemon's socket, absolute
 }
 
 type Manager struct {
@@ -455,27 +819,29 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 	if cwd == "" {
 		cwd, _ = os.UserHomeDir()
 	}
+	// The child resolves a relative cwd against the daemon's; store that
+	// absolute path, so every host view starts in the same directory.
+	cwd = absNoClean(cwd)
 	agent := filepath.Base(o.Cmd[0])
 
 	m.mu.Lock()
 	if o.Name == "" {
 		for {
 			m.seq++
-			o.Name = fmt.Sprintf("%s-%d", agent, m.seq)
+			o.Name = autoName(agent, m.seq)
 			if !m.nameTakenLocked(o.Name) {
 				break
 			}
 		}
+	} else if err := checkName(o.Name); err != nil {
+		m.mu.Unlock()
+		return nil, err
 	} else if m.nameTakenLocked(o.Name) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("session name %q already in use", o.Name)
 	}
-	if strings.ContainsAny(o.Name, " /\t\n") || strings.HasPrefix(o.Name, "-") {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("invalid session name %q", o.Name)
-	}
 	id := "s" + randHex(5)
-	proc, err := startProc(o.Cmd, cwd, childEnv(o, id), o.Cols, o.Rows)
+	proc, err := startProcess(o.Cmd, cwd, childEnv(o, id), o.Cols, o.Rows)
 	if err != nil {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("start %v: %w", o.Cmd, err)
@@ -483,7 +849,7 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 	s := &Session{
 		ID: id, Name: o.Name, Agent: agent, Cwd: cwd, Origin: o.Origin, Cmd: o.Cmd, Created: time.Now(),
 		mgr: m, proc: proc, ring: newRing(m.cfg.Scrollback), subs: map[*sub]struct{}{},
-		cols: o.Cols, rows: o.Rows, lastOut: time.Now(), status: "working",
+		cols: o.Cols, rows: o.Rows, lastOut: time.Now(), status: "working", source: "heuristic",
 		readDone: make(chan struct{}), done: make(chan struct{}),
 	}
 	m.sessions[id] = s
@@ -503,6 +869,51 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 		go m.mirror(s, mirror)
 	}
 	return s, nil
+}
+
+// Session names are safe for every host: hc allows 1–32 of a-z 0-9 - _.
+var (
+	nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	idRe   = regexp.MustCompile(`^s[0-9a-f]{10}$`)
+)
+
+// checkName rejects a name hosts cannot use, or one shaped like a session
+// ID (so a name can never capture an ID lookup).
+func checkName(n string) error {
+	if !nameRe.MatchString(n) {
+		return fmt.Errorf("invalid session name %q: use 1-32 of a-z 0-9 - _, starting with a letter or digit", n)
+	}
+	if idRe.MatchString(n) {
+		return fmt.Errorf("invalid session name %q: it looks like a session ID (s + 10 hex digits)", n)
+	}
+	return nil
+}
+
+// autoName makes a host-safe name from a command base name and a counter:
+// lower-case it, replace each run of invalid characters with -, strip
+// leading characters outside a-z 0-9 (nothing left: "s"), truncate so
+// "-<n>" fits in 32, trim a trailing -, then append "-<n>".
+func autoName(base string, n int) string {
+	var b strings.Builder
+	dash := false
+	for _, c := range strings.ToLower(base) {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteRune(c)
+			dash = false
+		} else if !dash {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	name := strings.TrimLeftFunc(b.String(), func(c rune) bool { return !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) })
+	if name == "" {
+		name = "s"
+	}
+	suffix := fmt.Sprintf("-%d", n)
+	if max := 32 - len(suffix); len(name) > max {
+		name = name[:max]
+	}
+	return strings.TrimRight(name, "-") + suffix
 }
 
 func (m *Manager) Remove(key string) error {
@@ -548,29 +959,34 @@ func (m *Manager) Wait(key, until string, timeout time.Duration) (*SessionInfo, 
 	}
 }
 
-// statusLoop derives working/idle from output activity unless the agent
-// reports its own status via OSC 7501 (which then wins for 30s per report).
+// statusLoop derives working/idle from output activity until the agent
+// reports its own status via OSC 7501. After the first valid record the OSC
+// status is authoritative until the session exits.
 func (m *Manager) statusLoop() {
 	t := time.NewTicker(300 * time.Millisecond)
 	for range t.C {
-		m.mu.Lock()
-		ss := make([]*Session, 0, len(m.sessions))
-		for _, s := range m.sessions {
-			ss = append(ss, s)
-		}
-		m.mu.Unlock()
-		now := time.Now()
-		for _, s := range ss {
-			s.mu.Lock()
-			if !s.exited && !(s.oscAuth && now.Sub(s.oscAt) < 30*time.Second) {
-				if now.Sub(s.lastOut) < m.cfg.IdleAfter {
-					s.setStatusLocked("working")
-				} else {
-					s.setStatusLocked("idle")
-				}
+		m.tickStatus(time.Now())
+	}
+}
+
+// tickStatus applies the heuristic at time now. Tests call it directly.
+func (m *Manager) tickStatus(now time.Time) {
+	m.mu.Lock()
+	ss := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		ss = append(ss, s)
+	}
+	m.mu.Unlock()
+	for _, s := range ss {
+		s.mu.Lock()
+		if !s.exited && !s.oscAuth {
+			if now.Sub(s.lastOut) < m.cfg.IdleAfter {
+				s.setStatusLocked("working", "heuristic")
+			} else {
+				s.setStatusLocked("idle", "heuristic")
 			}
-			s.mu.Unlock()
 		}
+		s.mu.Unlock()
 	}
 }
 
@@ -754,22 +1170,4 @@ func stripANSI(b []byte) string {
 		}
 	}
 	return string(out)
-}
-
-func containsByte(b []byte, c byte) bool {
-	for _, x := range b {
-		if x == c {
-			return true
-		}
-	}
-	return false
-}
-
-func lastIndexByte(b []byte, c byte) int {
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] == c {
-			return i
-		}
-	}
-	return -1
 }
