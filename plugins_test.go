@@ -828,7 +828,7 @@ func TestSizeTerminalRepliesNoOwnership(t *testing.T) {
 func TestSizeOwnerLeavesOrOverflows(t *testing.T) {
 	m := newFakeManager(t)
 	s, fp := spawnFake(t, m, SpawnOpts{Name: "size"})
-	attachSized(t, s, false, 100, 30)
+	a := attachSized(t, s, false, 100, 30)
 	b := attachSized(t, s, false, 80, 24)
 	s.Detach(b)
 	if fp.curSize() != "100x30" {
@@ -842,6 +842,11 @@ func TestSizeOwnerLeavesOrOverflows(t *testing.T) {
 	}
 	for i := 0; i < cap(c.ch)+1; i++ {
 		s.onOutput([]byte("x"))
+		if len(a.ch) > cap(a.ch)/2 {
+			// let a's reader catch up: only c (which never reads) may
+			// overflow, even on a loaded machine
+			waitFor(t, "a drains", func() bool { return len(a.ch) < cap(a.ch)/4 })
+		}
 	}
 	waitFor(t, "fallback after overflow", func() bool { return fp.curSize() == "100x30" })
 }
