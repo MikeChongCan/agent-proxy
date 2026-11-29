@@ -401,8 +401,12 @@ func cmdAccount(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: fleet-central account ls [--json] | account pick [--json]")
 	}
-	sub := args[0]
-	fl, pos := splitFlags(args[1:], map[string]bool{"json": true})
+	// flags may come before the subcommand too: account --json ls
+	fl, all := splitFlags(args, map[string]bool{"json": true})
+	if len(all) == 0 {
+		return errors.New("usage: fleet-central account ls [--json] | account pick [--json]")
+	}
+	sub, pos := all[0], all[1:]
 	fs := flag.NewFlagSet("account "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "JSON output")

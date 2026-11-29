@@ -310,12 +310,12 @@ func TestExtractOnAndAllowed(t *testing.T) {
 		{[]string{"--on", "m", "--", "--on", "no"}, "m", []string{"--", "--on", "no"}},
 		{[]string{"a", "b"}, "", []string{"a", "b"}},
 	} {
-		host, rest, err := extractOn(tc.in)
+		host, rest, err := extractOn("text", tc.in)
 		if err != nil || host != tc.host || !reflect.DeepEqual(rest, tc.rest) {
 			t.Errorf("extractOn(%q) = %q %q %v", tc.in, host, rest, err)
 		}
 	}
-	if _, _, err := extractOn([]string{"ls", "--on"}); err == nil {
+	if _, _, err := extractOn("ls", []string{"ls", "--on"}); err == nil {
 		t.Error("--on without a name must fail")
 	}
 	for _, ok := range [][]string{{"spawn"}, {"ls"}, {"send"}, {"text"}, {"wait"}, {"kill"}, {"rm"}, {"open"}, {"version"},

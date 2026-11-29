@@ -287,9 +287,34 @@ func firstLine(b []byte, def string) string {
 
 // ---------- --on ----------
 
-// extractOn removes --on NAME (also -on NAME and --on=NAME) from args. It
-// stops at "--", so a command line after it is never touched.
-func extractOn(args []string) (host string, rest []string, err error) {
+// onValueFlags are the flags that take a value, for the commands where the
+// place of --on matters (a value is never read as a flag).
+var onValueFlags = map[string][]string{
+	"run":   {"name", "cwd", "mirror", "origin", "profile", "account", "env"},
+	"spawn": {"name", "cwd", "mirror", "origin", "profile", "account", "env"},
+	"send":  {"keys"},
+}
+
+// extractOn removes --on NAME (also -on NAME and --on=NAME) from args.
+//
+// It reads --on only where it is a flag of fleet-central: for run and spawn
+// only before the child command (the executable and everything after it, or
+// after "--", belongs to the child); for send only before the text (after
+// NAME). It never reads past "--". Other commands have no free text, so --on
+// may be anywhere before "--".
+func extractOn(cmd string, args []string) (host string, rest []string, err error) {
+	takesValue := map[string]bool{}
+	for _, f := range onValueFlags[cmd] {
+		takesValue[f] = true
+	}
+	freePositionals := -1 // positionals that may precede the child command or text
+	switch cmd {
+	case "run", "spawn":
+		freePositionals = 0
+	case "send":
+		freePositionals = 1
+	}
+	npos := 0
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -311,6 +336,20 @@ func extractOn(args []string) (host string, rest []string, err error) {
 			}
 			continue
 		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			rest = append(rest, a)
+			if !strings.Contains(name, "=") && takesValue[name] && i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
+			continue
+		}
+		if freePositionals >= 0 && npos >= freePositionals {
+			// the child command or the text starts here: not ours
+			rest = append(rest, args[i:]...)
+			break
+		}
+		npos++
 		rest = append(rest, a)
 	}
 	return host, rest, nil

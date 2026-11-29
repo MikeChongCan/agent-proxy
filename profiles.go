@@ -236,8 +236,12 @@ func cmdProfile(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: fleet-central profile ls [--json] | profile show NAME [--json]")
 	}
-	sub, rest := args[0], args[1:]
-	fl, pos := splitFlags(rest, map[string]bool{"json": true})
+	// flags may come before the subcommand too: profile --json ls
+	fl, all := splitFlags(args, map[string]bool{"json": true})
+	if len(all) == 0 {
+		return errors.New("usage: fleet-central profile ls [--json] | profile show NAME [--json]")
+	}
+	sub, pos := all[0], all[1:]
 	fs := flag.NewFlagSet("profile "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "JSON output")

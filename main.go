@@ -166,7 +166,7 @@ func main() {
 // dispatch runs one command. __exec calls it again with the argv it received.
 func dispatch(cmd string, args []string) error {
 	if cmd != "sync" && cmd != "machine" {
-		host, rest, err := extractOn(args)
+		host, rest, err := extractOn(cmd, args)
 		if err != nil {
 			return err
 		}
