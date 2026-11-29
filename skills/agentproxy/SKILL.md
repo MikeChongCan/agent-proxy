@@ -40,4 +40,7 @@ agentproxy kill rev; agentproxy rm rev
   comes only from an agent that sends OSC 7501.
 - The HTTP API on `127.0.0.1:7777` needs `Authorization: Bearer $(agentproxy token)`.
   Never print the token in shared output.
-- Logs: `~/.agentproxy/agentproxy.log`.
+- Logs: `~/.agentproxy/agentproxy.log` (Windows: `%USERPROFILE%\.agentproxy\agentproxy.log`).
+- Windows: same commands (`agentproxy.exe`). Use `cmd`, `pwsh` or `claude` as the command.
+  `--mirror hc` works; `herdr` and `rex` need those tools on Windows. There is no stop
+  command; stop the daemon with `taskkill /F /IM agentproxy.exe` (this ends its sessions).
