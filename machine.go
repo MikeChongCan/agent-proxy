@@ -226,22 +226,38 @@ type execRequest struct {
 //
 // Unix shells exit 127: "bash: BIN: command not found", "sh: 1: BIN: not
 // found", "zsh:1: command not found: BIN", "bash: BIN: No such file or
-// directory". Windows cmd.exe and PowerShell print the message with the name
-// quoted and exit 1 (or 9009, which ssh shows as 49).
-func missingBinary(code int, stderr []byte, bin string) bool {
+// directory", fish "Unknown command: BIN".
+//
+// Windows, the shell prints the message with the name and nothing is on
+// stdout: cmd.exe "'BIN' is not recognized as an internal or external
+// command" (exit 9009, which ssh shows as 49; OpenSSH for Windows with a cmd
+// default shell was seen to give 1), PowerShell "The term 'BIN' is not
+// recognized as the name of a cmdlet" (exit 1).
+func missingBinary(code int, stdout, stderr []byte, bin string) bool {
 	if code == 0 || bin == "" {
 		return false
 	}
 	q := regexp.QuoteMeta(bin)
 	s := string(stderr)
 	if code == 127 {
-		unix := regexp.MustCompile(`(?m)(?:^|: )` + q + `: (?:command not found|not found|No such file or directory)\s*$|^[^\n]*command not found: ` + q + `\s*$`)
+		unix := regexp.MustCompile(`(?m)(?:^|: )` + q + `: (?:command not found|not found|No such file or directory)\s*$|^[^\n]*command not found: ` + q + `\s*$|^(?:fish: )?Unknown command: ` + q + `\s*$`)
 		if unix.MatchString(s) {
 			return true
 		}
 	}
-	win := regexp.MustCompile(`'` + q + `' is not recognized as (?:an internal or external command|the name of a cmdlet)`)
-	return win.MatchString(s)
+	if len(bytes.TrimSpace(stdout)) != 0 {
+		return false
+	}
+	switch code {
+	case 9009, 49, 1:
+		if regexp.MustCompile(`'` + q + `' is not recognized as an internal or external command`).MatchString(s) {
+			return true
+		}
+	}
+	if code == 1 {
+		return regexp.MustCompile(`The term '` + q + `' is not recognized as the name of a cmdlet`).MatchString(s)
+	}
+	return false
 }
 
 // missingBinErr: fleet-central is not installed (or not on PATH) on a machine.
@@ -279,7 +295,7 @@ func sshRun(ctx context.Context, m Machine, stdin []byte, args ...string) (stdou
 	if code == 255 {
 		return stdout, stderr, code, fmt.Errorf("ssh %s: %s", m.Name, firstLine(stderr, "connection failed"))
 	}
-	if len(args) > 0 && missingBinary(code, stderr, args[0]) {
+	if len(args) > 0 && missingBinary(code, stdout, stderr, args[0]) {
 		return stdout, stderr, code, &missingBinErr{Machine: m.Name}
 	}
 	return stdout, stderr, code, nil
