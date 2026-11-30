@@ -1,5 +1,5 @@
 // Package ws is a minimal, dependency-free RFC 6455 WebSocket implementation
-// (server upgrade + client dial) — enough for agent-proxy's attach streams and
+// (server upgrade + client dial) — enough for fleet-central's attach streams and
 // the Rex uplink. No extensions, no compression.
 package ws
 

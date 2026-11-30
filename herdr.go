@@ -44,7 +44,7 @@ func splitTargets(list string) []string {
 }
 
 // Open opens a view of the session in each target host. The view runs
-// `agent-proxy attach --sock <socket> <id>`, so it binds to this daemon and
+// `fleet-central attach --sock <socket> <id>`, so it binds to this daemon and
 // this session, never to a name.
 func (m *Manager) Open(s *Session, targets []string, focus bool) []OpenResult {
 	return m.OpenWith(s, targets, focus, nil)
@@ -118,13 +118,13 @@ func attachArgv(cmd, sock, id string) []string {
 	return []string{cmd, "attach", "--sock", sock, id}
 }
 
-// viewerCmd is the agent-proxy binary a frontend server (hc, Rex) runs. Those
+// viewerCmd is the fleet-central binary a frontend server (hc, Rex) runs. Those
 // servers have their own PATH, so prefer the absolute path of this binary.
 func viewerCmd(self string) string {
 	if self != "" {
 		return self
 	}
-	return "agent-proxy"
+	return "fleet-central"
 }
 
 // runCmd runs a frontend CLI and returns its combined output. Tests replace it.
@@ -428,7 +428,7 @@ func rexBlockState(bin, sid, block string) (string, error) {
 // no label lookup, so this is not idempotent.
 //
 //	herdr tab create --label NAME --cwd DIR [--focus|--no-focus]  → .result.root_pane.pane_id
-//	herdr pane run <pane_id> "agent-proxy attach --sock S ID"
+//	herdr pane run <pane_id> "fleet-central attach --sock S ID"
 //
 // herdrSock, when set, is the caller's HERDR_SOCKET_PATH: both commands run
 // with it, so the tab lands in the caller's herdr session.
@@ -476,11 +476,11 @@ func herdrBin() string {
 	return "herdr"
 }
 
-// attachCmdName prefers the bare command name when agent-proxy is on PATH, so
+// attachCmdName prefers the bare command name when fleet-central is on PATH, so
 // herdr's resume command ("first word must be a plain command") works.
 func attachCmdName(self string) string {
-	if p, err := exec.LookPath("agent-proxy"); err == nil && p != "" {
-		return "agent-proxy"
+	if p, err := exec.LookPath("fleet-central"); err == nil && p != "" {
+		return "fleet-central"
 	}
 	return viewerCmd(self)
 }

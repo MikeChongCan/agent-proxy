@@ -185,12 +185,17 @@ func qint(r *http.Request, k string, def int) int {
 	return def
 }
 
+// daemonFeatures are the spawn fields this daemon understands. The CLI reads
+// them from /v1/health: an older daemon has none and silently ignores
+// SpawnOpts.Profile, Account and Unset.
+var daemonFeatures = []string{"profiles", "account", "unset"}
+
 // Handler returns the route table. requireToken is true for the TCP listener
 // (Rex, browsers); the unix socket is protected by file permissions.
 func (a *API) Handler(requireToken bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "version": version})
+		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "features": daemonFeatures})
 	})
 	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, r *http.Request) { a.run(w, Cmd{Type: "list"}) })
 	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, r *http.Request) {

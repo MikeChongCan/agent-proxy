@@ -1,6 +1,8 @@
-# agent-proxy
+# fleet-central
 
-The command is `agent-proxy`. Some identifiers keep the old spelling on purpose so existing
+The command is `fleet-central` (`fleet-central.exe` on Windows). The installers also create
+`agent-proxy` and `agentproxy` (links on Unix, copies on Windows), so old commands, running daemons
+and herdr resume commands keep working. Some identifiers keep the old spelling on purpose so existing
 setups keep working: the `AGENTPROXY_*` environment variables, `~/.agentproxy`, the hc label
 `agentproxy.session`, the Rex label `agentproxy:<id>` and session `agentproxy`, the Rex
 actions `agentproxy_*`, and the herdr plugin id `agentproxy`.
@@ -10,7 +12,7 @@ A single Go daemon that **owns the PTYs** of your terminal and coding-agent CLIs
 session as an equal client and can type into it:
 
 ```
-                     ┌──────────────────────────── agent-proxy serve ───────────────────────────┐
+                     ┌──────────────────────────── fleet-central serve ─────────────────────────┐
   claude / codex ◄──►│ PTY + 4 MB scrollback ring + status (output activity / OSC 7501)        │
                      │                                                                          │
                      │  unix socket ~/.agentproxy/agentproxy.sock   (CLI, herdr panes, hc)      │
@@ -19,7 +21,7 @@ session as an equal client and can type into it:
                      └───────▲───────────────────▲───────────────────────▲─────────────────────┘
                              │                   │                       │
                 herdr pane:  │      hc terminal: │              Rex: HTTP/WS API or
-        `agent-proxy attach X`│ `agent-proxy attach X`            the uplink protocol
+      `fleet-central attach X`│ `fleet-central attach X`            the uplink protocol
 ```
 
 * Pure Go standard library — no third-party modules (own PTY + WebSocket code).
@@ -30,20 +32,20 @@ session as an equal client and can type into it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.sh | sh
-agent-proxy serve --daemon --mirror hc,rex   # or: agent-proxy serve (foreground, logs to stderr)
+fleet-central serve --daemon --mirror hc,rex   # or: fleet-central serve (foreground, logs to stderr)
 ```
 
 The script gets the right binary for macOS or Linux (arm64, amd64) from
 [GitHub Releases](https://github.com/MikeChongCan/fleet-central/releases), checks its
 SHA-256 and puts it in `~/.local/bin`. Set `AGENTPROXY_INSTALL_DIR` for another folder or
 `AGENTPROXY_VERSION=v0.2.0` for a fixed version. herdr's resume command needs
-`agent-proxy` on your `PATH`.
+`fleet-central` on your `PATH`.
 
 Windows (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.ps1 | iex
-agent-proxy serve --daemon --mirror hc
+fleet-central serve --daemon --mirror hc
 ```
 
 See [Windows](#windows) for details.
@@ -51,19 +53,19 @@ See [Windows](#windows) for details.
 From source (Go 1.22+):
 
 ```sh
-git clone https://github.com/MikeChongCan/fleet-central && cd agent-proxy
-go build -o ~/.local/bin/agent-proxy .
+git clone https://github.com/MikeChongCan/fleet-central && cd fleet-central
+go build -o ~/.local/bin/fleet-central .
 ```
 
-Logs (daemon mode): `~/.agentproxy/agentproxy.log`. Token: `agent-proxy token`.
+Logs (daemon mode): `~/.agentproxy/agentproxy.log`. Token: `fleet-central token`.
 
 ### Agent skill
 
-`skills/agent-proxy/SKILL.md` teaches a coding agent (Claude Code and others) to use
-agent-proxy. Install it for Claude Code:
+`skills/fleet-central/SKILL.md` teaches a coding agent (Claude Code and others) to use
+fleet-central. Install it for Claude Code:
 
 ```sh
-mkdir -p ~/.claude/skills && cp -R skills/agent-proxy ~/.claude/skills/
+mkdir -p ~/.claude/skills && cp -R skills/fleet-central ~/.claude/skills/
 ```
 
 ### Release
@@ -75,27 +77,155 @@ on GitHub Releases.
 ## Everyday use
 
 ```sh
-agent-proxy run -- claude                     # start + attach here (Ctrl-\ detaches, agent keeps running)
-agent-proxy spawn --name rev -- codex         # start in background
-agent-proxy ls
-agent-proxy attach rev                        # from any terminal, herdr pane or hc terminal
-agent-proxy send rev --submit "review the diff in src/"
-agent-proxy wait rev --until idle --timeout 15m
-agent-proxy text rev --lines 40               # plain-text tail (ANSI stripped)
-agent-proxy send rev --keys esc               # keys: enter esc tab up down ctrl+c shift+tab …
-agent-proxy kill rev ; agent-proxy rm rev
-agent-proxy open rev --in hc,rex              # open in hosts; an open view gives exists / focused
+fleet-central run -- claude                     # start + attach here (Ctrl-\ detaches, agent keeps running)
+fleet-central spawn --name rev -- codex         # start in background
+fleet-central ls
+fleet-central attach rev                        # from any terminal, herdr pane or hc terminal
+fleet-central send rev --submit "review the diff in src/"
+fleet-central wait rev --until idle --timeout 15m
+fleet-central text rev --lines 40               # plain-text tail (ANSI stripped)
+fleet-central send rev --keys esc               # keys: enter esc tab up down ctrl+c shift+tab …
+fleet-central kill rev ; fleet-central rm rev
+fleet-central open rev --in hc,rex              # open in hosts; an open view gives exists / focused
 ```
 
 Session names are 1–32 characters of `a-z 0-9 - _` and start with a letter or digit (the
 rule hc uses). A name shaped like a session ID (`s` + 10 hex digits) is rejected. Without
-`--name`, agent-proxy makes one from the command, like `claude-1`. Every command takes a
+`--name`, fleet-central makes one from the command, like `claude-1`. Every command takes a
 name or an ID.
+
+## Fleet subcommands
+
+These commands turn one machine into a fleet. Design: `docs/design/fleet-subcommands.md`.
+All files live in `~/.agentproxy/` (`AGENTPROXY_HOME`). `AGENTPROXY_HOME` must be a private directory (only your user can read it): it holds the API token, profiles and carry files.
+
+### Launch profiles (`profile`)
+
+`profiles.json` (optional) names a command with its environment. Built-in profiles exist
+without the file: `claude`, `codex`, `agy`, and `shell` (your `$SHELL`, or `cmd.exe`). A profile in
+the file with the same name replaces the built-in one.
+
+```json
+{ "profiles": { "deepseek-claude": {
+    "cmd": ["claude", "--disallowedTools", "WebSearch"],
+    "env": { "ANTHROPIC_BASE_URL": "https://tg.example/v1" },
+    "env_files": { "ANTHROPIC_AUTH_TOKEN": "~/.config/token-gate/key" },
+    "unset": ["ANTHROPIC_API_KEY"],
+    "config_dir": "~/.claude-azure",
+    "mirror": "hc,rex" } } }
+```
+
+- `cmd` is the full argv. Permission flags are never added for you.
+- `env_files`: the daemon reads each file when it spawns, trims it, and gives the value only to
+  the child environment. The value is never in argv, logs, `ls`, `profile show` or API output.
+  A missing or empty file fails the spawn with an error that names the file. The path must be
+  absolute or start with `~` (a relative path would differ between the CLI and the daemon).
+- `unset` removes variables from the child. It applies to the final environment: the inherited
+  one, the profile `env`, the `env_files` and `--env`. `config_dir` sets `CLAUDE_CONFIG_DIR`.
+  `--account main` always removes `CLAUDE_CONFIG_DIR`, and a numbered account always sets it. On
+  Windows, names are compared without case. `mirror` is the default `--mirror`.
+- A daemon from before profiles ignores `--profile` and `--account`: the CLI checks `/v1/health`
+  (`features`) and refuses with a "daemon too old, restart it" error. It never restarts the
+  daemon, because that would kill its sessions.
+
+```sh
+fleet-central profile ls [--json]
+fleet-central profile show deepseek-claude       # shows each env_files path and if it exists
+fleet-central spawn --profile deepseek-claude --name ds [--account auto] [--mirror hc] [-- extra args]
+```
+
+The API takes `profile` in the spawn options. The daemon looks it up in its own profiles file,
+so a caller can only pick a configured profile. `ls` shows `PROFILE` and `ACCOUNT` columns.
+
+### Claude accounts (`account`)
+
+A port of `cc-lb`. Accounts are `main` (`~/.claude`) and every `~/.claude-account<N>` folder
+(name: `N`). The OAuth token comes from the macOS Keychain (service `Claude Code-credentials`, or
+`Claude Code-credentials-<first 8 hex of sha256(dir path)>`) or, on other systems, from
+`<dir>/.credentials.json`. It is used only for one request to the usage API and never printed.
+
+```sh
+fleet-central account ls [--json]     # NAME DIR REMAINING NOTE; skipped accounts show the reason
+fleet-central account pick [--json]   # the usable account with the most quota left; exit 1 if none
+fleet-central spawn --profile claude --account auto   # or main, or N
+```
+
+Remaining quota: five-hour window `100 - utilization`; if the account has only a seven-day window,
+day N of it has a budget of `min(100, N*20)` percent. A locked window, a used-up week, an expired
+or locked token, or a failed request makes the account unusable. `--account` sets
+`CLAUDE_CONFIG_DIR` (`main` removes it) and wins over a profile's `config_dir`.
+
+### Machines (`machine`, `--on`)
+
+`machines.json`: `{"machines":[{"name":"pika","ssh":"pika"},{"name":"win","ssh":"mike-win-laptop","os":"windows"}]}`.
+
+```sh
+fleet-central machine add pika [--ssh TARGET] [--os darwin|linux|windows]   # os is detected if missing
+fleet-central machine ls [--json]
+fleet-central machine rm pika
+fleet-central ls --on pika            # also: spawn send text wait kill rm open version
+fleet-central profile ls --on pika    # also: account ls|pick
+fleet-central attach --on pika rev    # ssh -t pika fleet-central attach rev
+```
+
+`--on NAME` runs `ssh -o BatchMode=yes -o ConnectTimeout=10 TARGET fleet-central __exec` and sends the
+real argv as JSON on stdin, so no shell quoting is needed (Windows `cmd.exe` works). The remote
+exit code, stdout and stderr pass through. If the remote has no `fleet-central`, the error says to
+run `fleet-central sync --on NAME`.
+
+`--on` is read only among the flags of fleet-central: for `spawn` only before the command (the
+command and its arguments, or everything after `--`, belong to the child) and for `send` only
+before the text.
+
+For tests and special installs, a machine can have `"bin"` (the path of the remote binary: letters,
+digits and `_ . / : + @ ~ -` only (and `\` for a machine with `os` windows), no spaces, quotes or shell characters, no leading `-`; or set
+`AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
+command, for example `AGENTPROXY_HOME` and `AGENTPROXY_LISTEN` for a separate remote daemon).
+`machine add NAME --bin PATH --env K=V` writes them. `attach --on` ignores `env`.
+
+### `status`
+
+```sh
+fleet-central status [--all] [--json]   # MACHINE NAME STATUS SOURCE ACCOUNT CLIENTS AGE CMD
+```
+
+Without `--all`: this machine. With `--all`: every machine (`ls --json` over ssh, in parallel, 15 s
+each). Order: blocked, working, idle, exited, then unreachable machines (one row with the error).
+Exit 0 unless every machine fails.
+
+### `sync`
+
+```sh
+fleet-central sync --check            # ok vX | drift vY | unreachable ...; exit 1 on drift
+fleet-central sync [--on NAME] [--profiles]
+```
+
+Makes each machine run this release. On a mismatch it runs the release installer on the remote at
+this exact version: Unix downloads `install.sh` to a temp file and runs it (a failed download is an
+error); Windows runs `powershell -EncodedCommand`. With a machine `bin`, the installer gets that
+folder (`AGENTPROXY_INSTALL_DIR`). A new binary on disk does not change the running daemon:
+`version --json` shows `"daemon"` (and `"daemon_error"` if the probe failed; a machine with `env` is probed with that env), and sync reports `ok vX (daemon vY: restart needed)` or `(daemon probe failed: ...)` as drift
+(exit 1). A `bin` that is not named `fleet-central` (`fleet-central.exe`) cannot be updated by sync. It never kills sessions; restart the daemon yourself when they are done.
+A local `-dev` build is refused. `--profiles` also copies `profiles.json` (mode 0600) and lists
+the `env_files` that are missing on the remote. It never copies the key files.
+
+### `carry`
+
+```sh
+fleet-central carry rev [--lines 400] [--profile P] [--account A] [--name NEW] [--kill-old]
+```
+
+Checks the name, profile and account first. Then it writes the plain-text tail of `rev` to a new
+file `~/.agentproxy/carry/<new-name>.md` (absolute path, created exclusively with mode 0600; if the
+name is taken it uses `<new-name>-2.md` and so on), starts a new session with the same profile or
+command (the account is kept only if the profile is the same), waits until it is idle (60 s), then sends
+one line: `Read <file>. It is the end of my previous session "rev". Continue that work from there.`
+`--kill-old` kills `rev` after the send. The new session's name and ID are printed.
 
 ## Open a session in a host (`open`)
 
 ```sh
-agent-proxy open rev --in hc,rex,herdr
+fleet-central open rev --in hc,rex,herdr
 ```
 
 `open` runs in the daemon, so the daemon's `--hc-bin`, `--rex-bin`, `--rex-session` and
@@ -113,7 +243,7 @@ lookup, so `open --in herdr` always makes a new tab. `herdr-open NAME` is the sa
 is sent to the daemon). Exited sessions are rejected. If the running daemon is older and
 has no `open`, restart it (`herdr-open` and `pick --herdr` then fall back to the old way).
 
-Every view runs `/abs/path/agent-proxy attach --sock <daemon socket> <session id>`, so a
+Every view runs `/abs/path/fleet-central attach --sock <daemon socket> <session id>`, so a
 view never binds to a name that a new session reused, and never to another daemon.
 Closing a view only detaches. Only `kill`, `rm` or the program's exit ends a session, and
 then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the block.
@@ -123,8 +253,8 @@ then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the
 **Plugin** (`herdr-plugin/`):
 
 ```sh
-herdr plugin link /path/to/agent-proxy/herdr-plugin     # dev
-# or push it to GitHub with the topic `herdr-plugin` and: herdr plugin install you/agent-proxy/herdr-plugin
+herdr plugin link /path/to/fleet-central/herdr-plugin     # dev
+# or push it to GitHub with the topic `herdr-plugin` and: herdr plugin install you/fleet-central/herdr-plugin
 ```
 
 * `[[startup]]` starts the daemon with `--mirror herdr`, so **any session Rex starts appears
@@ -140,11 +270,11 @@ herdr plugin link /path/to/agent-proxy/herdr-plugin     # dev
   ```
 
 **Agent status in the sidebar.** Inside a herdr pane the foreground process is
-`agent-proxy`, not `claude`, so herdr's own detection can't see the agent. The attach client
+`fleet-central`, not `claude`, so herdr's own detection can't see the agent. The attach client
 reports for it via herdr's integration API:
 
 ```
-herdr pane report-agent $HERDR_PANE_ID --source agentproxy --agent claude --state working|idle|blocked --seq N -- agent-proxy attach --sock S ID
+herdr pane report-agent $HERDR_PANE_ID --source agentproxy --agent claude --state working|idle|blocked --seq N -- fleet-central attach --sock S ID
 herdr pane release-agent $HERDR_PANE_ID --source agentproxy --agent claude --seq N    # on detach/exit
 ```
 
@@ -154,16 +284,16 @@ resume command, which lets herdr re-attach the pane after a restore.
 ## herdr-core (`hc`) integration
 
 ```sh
-agent-proxy serve --daemon --mirror hc       # every new session opens as an hc terminal
-agent-proxy open rev --in hc                  # or open one session on demand
+fleet-central serve --daemon --mirror hc       # every new session opens as an hc terminal
+fleet-central open rev --in hc                  # or open one session on demand
 ```
 
-agent-proxy runs:
+fleet-central runs:
 
 ```
 hc ls --json --label agentproxy.session=<id>          # an open view gives "exists"
 hc run --bg --rm --no-parent --outlive-parent --cwd <session cwd> --name <name> \
-  --label agentproxy.session=<id> -- /abs/agent-proxy attach --sock <socket> <id>
+  --label agentproxy.session=<id> -- /abs/fleet-central attach --sock <socket> <id>
 ```
 
 The terminal is named like the session. If another live hc terminal has that name, it is
@@ -183,31 +313,31 @@ value (`--herdr-space ""`) keeps hc views out of the Herdr app.
 
 ## Windows
 
-agent-proxy runs on Windows 10 1809+ and Windows 11 (amd64, arm64). It uses ConPTY for the
+fleet-central runs on Windows 10 1809+ and Windows 11 (amd64, arm64). It uses ConPTY for the
 session terminals and an AF_UNIX socket (`%USERPROFILE%\.agentproxy\agentproxy.sock`) for
 the CLI, so the commands are the same as on macOS and Linux.
 
 Install: `install.ps1` gets the zip for your CPU from GitHub Releases, checks its SHA-256
-against `checksums.txt`, puts `agent-proxy.exe` in `%LOCALAPPDATA%\Programs\agent-proxy`,
+against `checksums.txt`, puts `fleet-central.exe` in `%LOCALAPPDATA%\Programs\fleet-central`,
 adds that folder to your user `PATH` and prints the version. Options (set them before
 `irm … | iex`): `$env:AGENTPROXY_VERSION = "v0.2.0"`, `$env:AGENTPROXY_INSTALL_DIR`,
 `$env:AGENTPROXY_NO_MODIFY_PATH = "1"`.
 
 ```powershell
-agent-proxy serve --daemon --mirror hc
-agent-proxy spawn --name rev -- claude         # or: -- pwsh, -- cmd
-agent-proxy send rev --submit "review the diff"
-agent-proxy wait rev --until idle --timeout 15m
-agent-proxy text rev --lines 40
-agent-proxy attach rev                          # in Windows Terminal; Ctrl-\ detaches
-taskkill /F /IM agent-proxy.exe                 # stop the daemon (ends its sessions)
+fleet-central serve --daemon --mirror hc
+fleet-central spawn --name rev -- claude         # or: -- pwsh, -- cmd
+fleet-central send rev --submit "review the diff"
+fleet-central wait rev --until idle --timeout 15m
+fleet-central text rev --lines 40
+fleet-central attach rev                          # in Windows Terminal; Ctrl-\ detaches
+taskkill /F /IM fleet-central.exe                 # stop the daemon (ends its sessions)
 ```
 
 What works: the daemon (`serve --daemon` starts it with no console window; it keeps
 running after you close the terminal or the ssh session), `spawn` / `run`, `send`, `text`,
 `wait`, `kill`, `rm`, the HTTP API with the token, `attach` in Windows Terminal or any
 console (raw VT input, size polled every 250 ms), and `--mirror hc` / `open --in hc`
-(herdr-core terminals run `agent-proxy.exe attach --sock … ID`). If `hc.exe` is not on the
+(herdr-core terminals run `fleet-central.exe attach --sock … ID`). If `hc.exe` is not on the
 daemon's `PATH`, pass `--hc-bin`.
 
 Differences from unix:
@@ -224,15 +354,15 @@ Differences from unix:
 ### Rex app: show every session as a Rex window (`--mirror rex`)
 
 ```sh
-agent-proxy serve --daemon --mirror hc,rex     # every new session opens in hc AND in Rex
-agent-proxy spawn --name test-1 --mirror rex -- claude
+fleet-central serve --daemon --mirror hc,rex     # every new session opens in hc AND in Rex
+fleet-central spawn --name test-1 --mirror rex -- claude
 ```
 
 Each session opens as a new window in one Rex session (label `agentproxy`, made on
 first use; change it with `--rex-session` or `AGENTPROXY_REX_SESSION`, a label or a full
 session ID). The window has one terminal block labeled `agentproxy:<id>` that runs the
 viewer, so typing in Rex, hc, herdr or the CLI all goes to the same PTY. A mirror does not
-take focus; `open` does. agent-proxy runs:
+take focus; `open` does. fleet-central runs:
 
 ```
 rex ls --json                                    # find the session by label or ID
@@ -242,11 +372,11 @@ rex api call -s <sid> session.focus_block '{"block_id":B}'      # live view, ope
 rex api call -s <sid> block.close '{"block_id":B}'              # dead view (exited, still shown)
 rex api call -s <sid> session.new_window '{"window_label":NAME,"focus":false,"layout":{"block":{
   "flavor":"com.superlogical.terminal.shell","label":"agentproxy:<id>",
-  "options":{"command":["/abs/agent-proxy","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
+  "options":{"command":["/abs/fleet-central","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
 rex api call session.create '{"label":"agentproxy","initial_windows":[...]}'   # first time
 ```
 
-Mirrors for hc and Rex use the absolute path of the agent-proxy binary, because those
+Mirrors for hc and Rex use the absolute path of the fleet-central binary, because those
 servers have their own `PATH`. Rex closes a block when its program ends, except after a
 failure in the first 250 ms (so you can read the error).
 
@@ -256,17 +386,17 @@ failure in the first 250 ms (so you can read the error).
 
 | Action | What it does |
 |---|---|
-| `agentproxy_open` | pick a session, then `agent-proxy open <id> --in rex` |
-| `agentproxy_new` | pick Claude Code, Codex or a shell, then `agent-proxy spawn --mirror rex -- <cmd>` |
-| `agentproxy_kill` | pick a session, then `agent-proxy kill <id>` |
+| `agentproxy_open` | pick a session, then `fleet-central open <id> --in rex` |
+| `agentproxy_new` | pick Claude Code, Codex or a shell, then `fleet-central spawn --mirror rex -- <cmd>` |
+| `agentproxy_kill` | pick a session, then `fleet-central kill <id>` |
 
 Install: add one line to `~/.config/rex/init.lua`, then run `rex config reload`:
 
 ```lua
-dofile("/path/to/agent-proxy/rex/agent-proxy.lua")
+dofile("/path/to/fleet-central/rex/agent-proxy.lua")
 ```
 
-Rex runs programs with its own `PATH`. If it cannot find `agent-proxy`, set
+Rex runs programs with its own `PATH`. If it cannot find `fleet-central`, set
 `AGENTPROXY_BIN` for the Rex server. Each action also takes its choice as an argument,
 which skips the picker: `rex do agentproxy_open id=s1a2b3c4d5`,
 `rex do agentproxy_new agent=codex cwd=~/app`, `rex do agentproxy_kill id=s1a2b3c4d5`.
@@ -276,9 +406,9 @@ which skips the picker: `rex do agentproxy_open id=s1a2b3c4d5`,
 Two ways in. Both share one command vocabulary. The current Rex app does not call
 these itself yet; use `--mirror rex` above to see sessions in Rex.
 
-### A. Rex calls agent-proxy (HTTP + WebSocket on 127.0.0.1:7777)
+### A. Rex calls fleet-central (HTTP + WebSocket on 127.0.0.1:7777)
 
-Auth: `Authorization: Bearer $(agent-proxy token)` or `?token=` (for WebSockets).
+Auth: `Authorization: Bearer $(fleet-central token)` or `?token=` (for WebSockets).
 
 | Method & path | Body / query | |
 |---|---|---|
@@ -301,10 +431,10 @@ JSON: server sends `hello`, `status`, `exit`, `overflow`. The client may send
 `{"type":"resize",...}` or `{"type":"input","text":...,"submit":true}`. Use `passive=1` for
 headless consumers so Rex never fights a human over terminal size.
 
-### B. agent-proxy dials Rex (`serve --rex ws://127.0.0.1:9000/agents`)
+### B. fleet-central dials Rex (`serve --rex ws://127.0.0.1:9000/agents`)
 
 One multiplexed WebSocket, auto-reconnect with backoff, `Authorization: Bearer
-<--rex-token or agent-proxy token>`.
+<--rex-token or fleet-central token>`.
 
 proxy → Rex
 ```json
@@ -325,7 +455,7 @@ Rex → proxy (any command; `req` is echoed back)
 `offset` is the session's byte position before the chunk; a gap means chunks were dropped
 (slow consumer) — resync with `replay`.
 
-Try it without Rex: `go run ./examples/fakerex` then `agent-proxy serve --rex ws://127.0.0.1:9000/agents`.
+Try it without Rex: `go run ./examples/fakerex` then `fleet-central serve --rex ws://127.0.0.1:9000/agents`.
 
 ## Status
 
@@ -381,12 +511,18 @@ session.go     PTY sessions, scrollback ring, fan-out, status
 api.go         HTTP / WebSocket / SSE API + shared command set
 uplink.go      outbound Rex connection
 herdr.go       open / mirror into hc, Rex and herdr
+profiles.go    launch profiles (profile, spawn --profile)
+account.go     Claude account quota (account, spawn --account)
+machine.go     machines, --on over ssh, hidden __exec / __write-profiles
+status.go      status [--all]
+sync.go        sync [--check] [--on] [--profiles]
+carry.go       carry NAME
 platform_*.go  per-OS process start, signals, daemon start, resize watch
 internal/pty   PTY + termios (linux, darwin), ConPTY + console (windows), no cgo
 internal/ws    minimal RFC 6455 WebSocket
 reporter.go    attach client status reporting (OSC 7501, herdr)
 herdr-plugin/  herdr-plugin.toml + scripts
-rex/           Rex Lua actions (agent-proxy.lua)
+rex/           Rex Lua actions (agent-proxy.lua; the file keeps its name)
 examples/fakerex  Rex stand-in for testing
 skills/        agent skill (SKILL.md)
 install.sh     release installer (macOS, Linux)

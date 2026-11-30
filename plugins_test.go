@@ -565,7 +565,7 @@ func TestReporterHerdrSeqResumeAndRelease(t *testing.T) {
 		}
 		last = seq
 		if i < len(calls)-1 {
-			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- agent-proxy attach --sock /tmp/ap.sock s0123456789") &&
+			if c[1] != "report-agent" || !strings.HasSuffix(strings.Join(c, " "), "-- fleet-central attach --sock /tmp/ap.sock s0123456789") &&
 				!strings.HasSuffix(strings.Join(c, " "), "-- /bin/ap attach --sock /tmp/ap.sock s0123456789") {
 				t.Fatalf("report without resume command: %v", c)
 			}
@@ -828,7 +828,7 @@ func TestSizeTerminalRepliesNoOwnership(t *testing.T) {
 func TestSizeOwnerLeavesOrOverflows(t *testing.T) {
 	m := newFakeManager(t)
 	s, fp := spawnFake(t, m, SpawnOpts{Name: "size"})
-	attachSized(t, s, false, 100, 30)
+	a := attachSized(t, s, false, 100, 30)
 	b := attachSized(t, s, false, 80, 24)
 	s.Detach(b)
 	if fp.curSize() != "100x30" {
@@ -842,6 +842,11 @@ func TestSizeOwnerLeavesOrOverflows(t *testing.T) {
 	}
 	for i := 0; i < cap(c.ch)+1; i++ {
 		s.onOutput([]byte("x"))
+		if len(a.ch) > cap(a.ch)/2 {
+			// let a's reader catch up: only c (which never reads) may
+			// overflow, even on a loaded machine
+			waitFor(t, "a drains", func() bool { return len(a.ch) < cap(a.ch)/4 })
+		}
 	}
 	waitFor(t, "fallback after overflow", func() bool { return fp.curSize() == "100x30" })
 }
@@ -1608,6 +1613,8 @@ func TestJSONInputReplyOrInvalidNoOwnership(t *testing.T) {
 	b := dialAttach(t, srv, "json", "&cols=80&rows=24")
 	readMsgs(t, b, 2)
 	waitFor(t, "B owns", func() bool { return fp.curSize() == "80x24" })
+	runtime.GC() // a GC here must not close b's connection (it did once in CI)
+	time.Sleep(50 * time.Millisecond)
 	cpr := base64.StdEncoding.EncodeToString([]byte("\x1b[5;1R"))
 	for _, msg := range []string{
 		`{"type":"input","data_b64":"!!!"}`,

@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// statusReporter is used by `agent-proxy attach`. A host cannot see the agent
-// (the view's foreground process is agent-proxy), so the attach client
+// statusReporter is used by `fleet-central attach`. A host cannot see the agent
+// (the view's foreground process is fleet-central), so the attach client
 // reports the session's state for it:
 //
 //   - OSC 7501 (herdr-core Program Status Protocol) when it runs in an hc

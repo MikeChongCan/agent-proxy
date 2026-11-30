@@ -42,6 +42,10 @@ func dialAttach(t *testing.T, srv *httptest.Server, name, q string) *ws.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Keep the connection reachable until the test ends: a test that stops
+	// using it would otherwise let the GC finalizer close the socket, and the
+	// server would see that client detach in the middle of the test.
+	t.Cleanup(func() { _ = conn.Close() })
 	return c
 }
 
