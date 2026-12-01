@@ -489,7 +489,7 @@ func herdrOpen(bin, self, sock string, herdrSock *string, info *SessionInfo, foc
 	if pane == "" {
 		return "", fmt.Errorf("could not find pane_id in herdr output: %s", out)
 	}
-	if out, err := runEnv(env, false, bin, "pane", "run", pane, shellJoin(viewerArgv(attachCmdName(self), sock, info.ID))); err != nil {
+	if out, err := runEnv(env, false, bin, "pane", "run", pane, shellJoin(viewerArgv(viewerCmd(self), sock, info.ID))); err != nil {
 		return "", fmt.Errorf("herdr pane run: %w: %s", err, out)
 	}
 	return "created", nil

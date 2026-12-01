@@ -90,7 +90,7 @@ func TestHealthReportsFeatures(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
 		t.Fatal(err)
 	}
-	if h.Version != version || strings.Join(h.Features, ",") != "profiles,account,unset" {
+	if h.Version != version || strings.Join(h.Features, ",") != "profiles,account,unset,mirror_skip,viewer" {
 		t.Errorf("health = %+v", h)
 	}
 }

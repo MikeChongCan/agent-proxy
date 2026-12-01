@@ -578,7 +578,8 @@ func (s *Session) InputFrom(sb *sub, human bool, write func() error) error {
 
 // isTerminalReply reports whether p holds only replies a terminal sends on
 // its own (not keys a person typed): CPR ESC[n;mR, DA ESC[?…c / ESC[>…c,
-// DSR ESC[…n, focus ESC[I / ESC[O, OSC ESC]…(BEL|ESC\), DCS ESCP…ESC\.
+// DSR ESC[…n, focus ESC[I / ESC[O, kitty keyboard flags ESC[?…u, DECRPM
+// ESC[?…$y / ESC[…$y, OSC ESC]…(BEL|ESC\), DCS ESCP…ESC\.
 // It is a best-effort heuristic.
 func isTerminalReply(p []byte) bool {
 	if len(p) == 0 {
@@ -594,19 +595,27 @@ func isTerminalReply(p []byte) bool {
 			for j < len(p) && p[j] >= 0x30 && p[j] <= 0x3f {
 				j++
 			}
-			if j >= len(p) {
+			k := j
+			for k < len(p) && p[k] >= 0x20 && p[k] <= 0x2f { // intermediate bytes
+				k++
+			}
+			if k >= len(p) {
 				return false
 			}
-			params, final := string(p[i+2:j]), p[j]
+			params, inter, final := string(p[i+2:j]), string(p[j:k]), p[k]
 			switch {
+			case inter == "$" && final == 'y' && decrpmRe.MatchString(params): // DECRPM
+			case inter != "":
+				return false
 			case final == 'R' && cprRe.MatchString(params):
 			case final == 'c' && (strings.HasPrefix(params, "?") || strings.HasPrefix(params, ">")):
 			case final == 'n' && params != "":
 			case (final == 'I' || final == 'O') && params == "":
+			case final == 'u' && kittyFlagsRe.MatchString(params): // kitty keyboard flags; CSI … u without ? is a key
 			default:
 				return false
 			}
-			i = j + 1
+			i = k + 1
 		case ']', 'P':
 			j, end := i+2, -1
 			for ; j < len(p); j++ {
@@ -630,7 +639,11 @@ func isTerminalReply(p []byte) bool {
 	return true
 }
 
-var cprRe = regexp.MustCompile(`^[0-9]+;[0-9]+$`)
+var (
+	cprRe        = regexp.MustCompile(`^[0-9]+;[0-9]+$`)
+	decrpmRe     = regexp.MustCompile(`^\??[0-9]+;[0-9]+$`)
+	kittyFlagsRe = regexp.MustCompile(`^\?[0-9]+$`)
+)
 
 // ---------- input / control ----------
 

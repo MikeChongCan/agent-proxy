@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -129,26 +132,66 @@ func TestSpawnMirrorSkip(t *testing.T) {
 			m := newFakeManager(t)
 			m.cfg.Mirror = tc.daemon
 			spawnFake(t, m, SpawnOpts{Name: "skip", Mirror: tc.mirror, MirrorSkip: []string{"hc"}})
+			// Wait for rex's last call (session.create), so the mirror
+			// goroutine is done with the fake before cleanup restores the
+			// real runCmd.
 			deadline := time.Now().Add(5 * time.Second)
-			for {
-				f.mu.Lock()
-				var hc, rex bool
-				for _, c := range f.calls {
-					hc = hc || c[0] == "hc"
-					rex = rex || c[0] == "rex"
-				}
-				f.mu.Unlock()
-				if hc {
-					t.Fatalf("mirrored into the skipped host hc: %v", f.calls)
-				}
-				if rex { // hc comes before rex in the list, so it would have run
-					return
-				}
+			for f.findAPI("session.create") == nil {
 				if time.Now().After(deadline) {
-					t.Fatal("no rex mirror")
+					t.Fatalf("no rex session.create: %v", f.calls)
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for _, c := range f.calls {
+				if c[0] == "hc" { // hc comes before rex in the list, so it would have run
+					t.Fatalf("mirrored into the skipped host hc: %v", f.calls)
+				}
+			}
 		})
+	}
+}
+
+// A herdr view runs the daemon's own binary, not a bare fleet-central on
+// PATH (that one can be older and not know --viewer).
+func TestHerdrViewUsesDaemonBinary(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fleet-central"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f := newFakeHosts(t)
+	info := SessionInfo{ID: "s0123456789", Name: "rev", Cwd: "/w"}
+	if _, err := herdrOpen("herdr", "/bin/ap", "/tmp/ap.sock", nil, &info, false); err != nil {
+		t.Fatal(err)
+	}
+	run := f.find("herdr", "pane")
+	if run == nil || run[len(run)-1] != "/bin/ap attach --viewer --sock /tmp/ap.sock s0123456789" {
+		t.Fatalf("calls %v", f.calls)
+	}
+	if got := attachArgv(attachCmdName("/bin/ap"), "/s", "s0123456789"); got[0] != "fleet-central" || slices.Contains(got, "--viewer") {
+		t.Fatalf("resume argv changed: %v", got)
+	}
+}
+
+func TestWarnMirrorSkipOldDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		health string
+		skip   []string
+		warn   bool
+	}{
+		{`{"ok":true,"version":"v0.5.0","features":["profiles","account","unset"]}`, []string{"hc"}, true},
+		{`{"ok":true,"version":"v0.4.0"}`, []string{"rex", "herdr"}, true},
+		{`{"ok":true,"version":"v0.6.0","features":["mirror_skip","viewer"]}`, []string{"hc"}, false},
+		{`{"ok":true,"version":"v0.4.0"}`, nil, false},
+	} {
+		oldDaemon(t, tc.health)
+		_, errb := capture(t)
+		warnMirrorSkip(newClient(), SpawnOpts{MirrorSkip: tc.skip})
+		got := errb.String()
+		if want := "the running daemon is old; restart it to stop duplicate views in " + strings.Join(tc.skip, ", "); tc.warn != strings.Contains(got, want) || (!tc.warn && got != "") {
+			t.Errorf("%s %v: stderr %q", tc.health, tc.skip, got)
+		}
 	}
 }

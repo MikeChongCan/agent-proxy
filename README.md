@@ -41,7 +41,16 @@ New sessions open in hc and in Rex by default (`--mirror hc,rex`). Use `--mirror
 * `run` inside an hc terminal, a Rex block or a herdr pane does not mirror into that same host.
   Your terminal already shows the session there. This also applies to an explicit `--mirror`.
 * A mirror view does not take the PTY size from your terminal. It takes the size only when you
-  type in it.
+  type in it, or when no other (non-viewer) terminal is attached. See **Size** below.
+
+These defaults and fixes (default `hc,rex`, `attach --viewer`, the host skip of `run`) apply only
+after you restart the running daemon. `serve --daemon` does not restart a daemon that runs. There
+is no stop command: kill the daemon process, then start it again. All its sessions stop with it,
+so do this when they are done:
+
+```sh
+pkill -f 'fleet-central serve'; fleet-central serve --daemon
+```
 
 The script gets the right binary for macOS or Linux (arm64, amd64) from
 [GitHub Releases](https://github.com/MikeChongCan/fleet-central/releases), checks its
@@ -190,7 +199,8 @@ digits and `_ . / : + @ ~ -` only (and `\` for a machine with `os` windows), no 
 `AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
 command, for example `AGENTPROXY_HOME`, `AGENTPROXY_LISTEN` and `AGENTPROXY_MIRROR=none` for a
 separate remote daemon). Set `AGENTPROXY_MIRROR=none` for a test daemon, or it opens windows in
-your real hc and Rex.
+your real hc and Rex. Also unset `AGENTPROXY_SOCK`, or set it to a path in the test home. Do this
+for the daemon start and for each later command: `AGENTPROXY_SOCK` overrides `AGENTPROXY_HOME`.
 `machine add NAME --bin PATH --env K=V` writes them. `attach --on` ignores `env`.
 
 ### `status`
@@ -496,9 +506,10 @@ It writes these only between escape sequences, never inside one, and never `unkn
 ## Behaviour notes
 
 * **Status**: see [Status](#status). `wait --until attention` returns on idle *or* blocked.
-* **Size** (best effort): the PTY has the size of the last client a person typed in. Before
-  anyone types, it has the size of the last client that attached. Passive clients never set
-  the size. The other views show output made for that size until someone types in them.
+* **Size** (best effort): the PTY has the size of the last client a person typed in. If
+  nobody typed, it has the size of the last ordinary client that attached. If only mirror
+  viewers (`attach --viewer`) are attached, it has the size of the last viewer that attached.
+  Passive clients never set the size. The other views show output made for that size until someone types in them.
   Replies a terminal sends on its own (cursor position, device attributes, focus in/out,
   OSC and DCS answers) do not count as typing; arrow keys and all other keys do. Attaching
   nudges a SIGWINCH so full-screen TUIs redraw. `POST /v1/sessions/{id}/resize` sets the size

@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -514,6 +515,21 @@ func requireDaemonFeatures(c *client, o SpawnOpts) error {
 	return nil
 }
 
+// warnMirrorSkip prints one warning when o skips a mirror host and the
+// daemon does not know mirror_skip (an old daemon ignores it). It never fails.
+func warnMirrorSkip(c *client, o SpawnOpts) {
+	if len(o.MirrorSkip) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	h, err := c.health(ctx)
+	if err != nil || slices.Contains(h.Features, "mirror_skip") {
+		return
+	}
+	fmt.Fprintf(errW, "fleet-central: the running daemon is old; restart it to stop duplicate views in %s\n", strings.Join(o.MirrorSkip, ", "))
+}
+
 func (c *client) do(method, path string, body, out any) error {
 	_, err := c.doStatus(context.Background(), method, path, body, out)
 	return err
@@ -614,6 +630,7 @@ func cmdRun(args []string, attach bool) error {
 	if err := requireDaemonFeatures(newClient(), o); err != nil {
 		return err
 	}
+	warnMirrorSkip(newClient(), o)
 	var info SessionInfo
 	if err := newClient().do("POST", "/v1/sessions", o, &info); err != nil {
 		return err

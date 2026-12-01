@@ -43,7 +43,9 @@ agent-proxy owns the process, PTY, scrollback, input, size and status. Hosts own
 session. This is the current behavior. A test now locks it in.
 
 ### 3.2 Bind by session ID (D6)
-- Generated viewer and resume commands are always `<abs agent-proxy> attach --sock <daemon's effective socket> <id>`,
+- Generated viewer commands are always `<abs agent-proxy> attach --viewer --sock <daemon's effective socket> <id>`
+  (`--viewer`: the view takes the PTY size only after a person types in it, or when no non-viewer terminal is
+  attached). Resume commands are `<agent-proxy> attach --sock <daemon's effective socket> <id>`,
   so a host's own `AGENTPROXY_SOCK`/`AGENTPROXY_HOME` cannot point the viewer at another daemon. The daemon
   makes the socket path absolute at startup, because viewers run in the session's cwd. The `env`
   wrapper is removed, so `agent-proxy` stays the first word for herdr.
@@ -239,7 +241,7 @@ Unit tests (CI on Linux, macOS and Windows; host CLIs are faked through `runCmd`
 - **open:**
   - hc: a labeled live terminal gives `exists` with no `hc run`.
   - hc: a name clash gives `<name20>-<id>`, and a second `open` gives `exists`.
-  - hc: the `hc run` argv carries `--rm --no-parent --outlive-parent --cwd --label --` and `attach --sock`.
+  - hc: the `hc run` argv carries `--rm --no-parent --outlive-parent --cwd --label --` and `attach --viewer --sock`.
   - hc: a conflict on both names gives a retry with `ap-<id>`.
   - Rex: an existing block label gives focus, not a new window.
   - Rex: a same-name window with another ID gives a new window.

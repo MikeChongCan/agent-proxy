@@ -187,8 +187,9 @@ func qint(r *http.Request, k string, def int) int {
 
 // daemonFeatures are the spawn fields this daemon understands. The CLI reads
 // them from /v1/health: an older daemon has none and silently ignores
-// SpawnOpts.Profile, Account and Unset.
-var daemonFeatures = []string{"profiles", "account", "unset"}
+// SpawnOpts.Profile, Account and Unset. "mirror_skip": it honors
+// SpawnOpts.MirrorSkip. "viewer": it honors attach viewer=1.
+var daemonFeatures = []string{"profiles", "account", "unset", "mirror_skip", "viewer"}
 
 // Handler returns the route table. requireToken is true for the TCP listener
 // (Rex, browsers); the unix socket is protected by file permissions.
