@@ -32,8 +32,11 @@ session as an equal client and can type into it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.sh | sh
-fleet-central serve --daemon --mirror hc,rex   # or: fleet-central serve (foreground, logs to stderr)
+fleet-central serve --daemon   # or: fleet-central serve (foreground, logs to stderr)
 ```
+
+New sessions open in hc and in Rex by default (`--mirror hc,rex`). Use `--mirror none`
+(or `AGENTPROXY_MIRROR=none`) to turn this off. A spawn or run can override it with `--mirror`.
 
 The script gets the right binary for macOS or Linux (arm64, amd64) from
 [GitHub Releases](https://github.com/MikeChongCan/fleet-central/releases), checks its
@@ -284,7 +287,7 @@ resume command, which lets herdr re-attach the pane after a restore.
 ## herdr-core (`hc`) integration
 
 ```sh
-fleet-central serve --daemon --mirror hc       # every new session opens as an hc terminal
+fleet-central serve --daemon --mirror hc       # only hc (the default is hc,rex)
 fleet-central open rev --in hc                  # or open one session on demand
 ```
 
@@ -354,7 +357,7 @@ Differences from unix:
 ### Rex app: show every session as a Rex window (`--mirror rex`)
 
 ```sh
-fleet-central serve --daemon --mirror hc,rex     # every new session opens in hc AND in Rex
+fleet-central serve --daemon                    # default --mirror hc,rex: every new session opens in hc AND in Rex
 fleet-central spawn --name test-1 --mirror rex -- claude
 ```
 

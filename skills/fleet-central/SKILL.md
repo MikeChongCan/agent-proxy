@@ -11,11 +11,11 @@ same session. Text typed in any frontend goes to the same agent.
 ## Start the daemon
 
 ```sh
-fleet-central serve --daemon --mirror hc,rex   # new sessions open in hc and in Rex
+fleet-central serve --daemon   # new sessions open in hc and in Rex (default --mirror hc,rex)
 ```
 
-`--mirror` takes `none`, `herdr`, `hc`, `rex`, or a list like `hc,rex`. A spawn can
-override it with `--mirror`.
+`--mirror` takes `none`, `herdr`, `hc`, `rex`, or a list like `hc,rex`. The default is
+`hc,rex`. A spawn or run can override it with `--mirror` (`--mirror none` for no mirror).
 
 ## Sessions
 

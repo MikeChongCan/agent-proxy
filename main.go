@@ -40,7 +40,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `fleet-central `+version+` — share live agent terminals between herdr, herdr-core, Rex and you
 
 daemon:
-  fleet-central serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...]
+  fleet-central serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...] (default hc,rex)
   fleet-central serve --daemon ...         start in background if not already running
 
 sessions:
@@ -307,7 +307,7 @@ func cmdServe(args []string) error {
 	listen := fs.String("listen", envOr("AGENTPROXY_LISTEN", "127.0.0.1:7777"), "TCP address for the HTTP/WS API (\"\" to disable)")
 	rex := fs.String("rex", os.Getenv("AGENTPROXY_REX_URL"), "Rex WebSocket URL to dial out to (optional)")
 	rexToken := fs.String("rex-token", os.Getenv("AGENTPROXY_REX_TOKEN"), "bearer token sent to Rex (default: fleet-central token)")
-	mirror := fs.String("mirror", envOr("AGENTPROXY_MIRROR", "none"), "auto-open new sessions in: none|herdr|hc|rex, or a list like hc,rex")
+	mirror := fs.String("mirror", envOr("AGENTPROXY_MIRROR", "hc,rex"), "auto-open new sessions in: none|herdr|hc|rex, or a list like hc,rex")
 	scroll := fs.Int("scrollback", 4<<20, "scrollback bytes kept per session")
 	idle := fs.Duration("idle-after", 1500*time.Millisecond, "no output for this long => status idle")
 	herdr := fs.String("herdr-bin", "", "herdr binary (default $HERDR_BIN_PATH or herdr)")
@@ -573,11 +573,7 @@ func cmdRun(args []string, attach bool) error {
 	sname := fs.String("name", "", "session name")
 	cwd := fs.String("cwd", "", "working directory (default: current dir)")
 	cwdHerdr := fs.Bool("cwd-from-herdr", false, "take cwd from HERDR_PLUGIN_CONTEXT_JSON")
-	def := "none"
-	if !attach {
-		def = ""
-	}
-	mirror := fs.String("mirror", def, "open in: none|herdr|hc|rex, or a list like hc,rex (spawn default: daemon setting)")
+	mirror := fs.String("mirror", "", "open in: none|herdr|hc|rex, or a list like hc,rex (default: daemon setting, hc,rex)")
 	origin := fs.String("origin", "cli", "origin label (herdr-plugin focuses the new herdr tab)")
 	profile := fs.String("profile", "", "launch profile (see: profile ls); the args after -- are added to its command")
 	account := fs.String("account", "", "Claude account: auto|main|N (see: account ls)")
