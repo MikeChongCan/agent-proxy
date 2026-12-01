@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,24 @@ func splitTargets(list string) []string {
 		}
 	}
 	return out
+}
+
+// skipTargets removes the targets in skip from a mirror list like "hc,rex".
+// It returns "none" when no target is left.
+func skipTargets(list string, skip []string) string {
+	if len(skip) == 0 {
+		return list
+	}
+	var keep []string
+	for _, t := range splitTargets(list) {
+		if !slices.Contains(skip, t) {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) == 0 {
+		return "none"
+	}
+	return strings.Join(keep, ",")
 }
 
 // Open opens a view of the session in each target host. The view runs
@@ -111,11 +130,18 @@ func absSockPath() string {
 	return p
 }
 
-// attachArgv is the viewer and resume command line. It always names the
-// socket and the session ID, so a host's own AGENTPROXY_SOCK or
-// AGENTPROXY_HOME cannot point it at another daemon or session.
+// attachArgv is the resume command line. It always names the socket and the
+// session ID, so a host's own AGENTPROXY_SOCK or AGENTPROXY_HOME cannot point
+// it at another daemon or session.
 func attachArgv(cmd, sock, id string) []string {
 	return []string{cmd, "attach", "--sock", sock, id}
+}
+
+// viewerArgv is the command line of a mirror or open view (hc, Rex, herdr).
+// --viewer marks it as a background view: it does not take the PTY size from
+// the user's terminal until a person types in it.
+func viewerArgv(cmd, sock, id string) []string {
+	return []string{cmd, "attach", "--viewer", "--sock", sock, id}
 }
 
 // viewerCmd is the fleet-central binary a frontend server (hc, Rex) runs. Those
@@ -212,7 +238,7 @@ func hcOpen(bin, self, sock, herdrSpace string, info *SessionInfo) (string, erro
 	if hcLive(bin, name) {
 		name = truncName(info.Name, 20) + "-" + info.ID
 	}
-	argv := attachArgv(viewerCmd(self), sock, info.ID)
+	argv := viewerArgv(viewerCmd(self), sock, info.ID)
 	run := func(name string) ([]byte, error) {
 		args := []string{"run", "--bg", "--rm", "--no-parent", "--outlive-parent"}
 		if info.Cwd != "" {
@@ -309,7 +335,7 @@ func rexOpen(bin, session, self, sock string, info *SessionInfo, focus bool) (st
 		"flavor": rexShellFlavor,
 		"label":  rexBlockLabel(info.ID),
 		"options": map[string]any{
-			"command": attachArgv(viewerCmd(self), sock, info.ID),
+			"command": viewerArgv(viewerCmd(self), sock, info.ID),
 			"shell":   "none",
 			"cwd":     info.Cwd,
 		},
@@ -463,7 +489,7 @@ func herdrOpen(bin, self, sock string, herdrSock *string, info *SessionInfo, foc
 	if pane == "" {
 		return "", fmt.Errorf("could not find pane_id in herdr output: %s", out)
 	}
-	if out, err := runEnv(env, false, bin, "pane", "run", pane, shellJoin(attachArgv(attachCmdName(self), sock, info.ID))); err != nil {
+	if out, err := runEnv(env, false, bin, "pane", "run", pane, shellJoin(viewerArgv(attachCmdName(self), sock, info.ID))); err != nil {
 		return "", fmt.Errorf("herdr pane run: %w: %s", err, out)
 	}
 	return "created", nil

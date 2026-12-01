@@ -38,6 +38,11 @@ fleet-central serve --daemon   # or: fleet-central serve (foreground, logs to st
 New sessions open in hc and in Rex by default (`--mirror hc,rex`). Use `--mirror none`
 (or `AGENTPROXY_MIRROR=none`) to turn this off. A spawn or run can override it with `--mirror`.
 
+* `run` inside an hc terminal, a Rex block or a herdr pane does not mirror into that same host.
+  Your terminal already shows the session there. This also applies to an explicit `--mirror`.
+* A mirror view does not take the PTY size from your terminal. It takes the size only when you
+  type in it.
+
 The script gets the right binary for macOS or Linux (arm64, amd64) from
 [GitHub Releases](https://github.com/MikeChongCan/fleet-central/releases), checks its
 SHA-256 and puts it in `~/.local/bin`. Set `AGENTPROXY_INSTALL_DIR` for another folder or
@@ -183,7 +188,9 @@ before the text.
 For tests and special installs, a machine can have `"bin"` (the path of the remote binary: letters,
 digits and `_ . / : + @ ~ -` only (and `\` for a machine with `os` windows), no spaces, quotes or shell characters, no leading `-`; or set
 `AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
-command, for example `AGENTPROXY_HOME` and `AGENTPROXY_LISTEN` for a separate remote daemon).
+command, for example `AGENTPROXY_HOME`, `AGENTPROXY_LISTEN` and `AGENTPROXY_MIRROR=none` for a
+separate remote daemon). Set `AGENTPROXY_MIRROR=none` for a test daemon, or it opens windows in
+your real hc and Rex.
 `machine add NAME --bin PATH --env K=V` writes them. `attach --on` ignores `env`.
 
 ### `status`
@@ -246,7 +253,7 @@ lookup, so `open --in herdr` always makes a new tab. `herdr-open NAME` is the sa
 is sent to the daemon). Exited sessions are rejected. If the running daemon is older and
 has no `open`, restart it (`herdr-open` and `pick --herdr` then fall back to the old way).
 
-Every view runs `/abs/path/fleet-central attach --sock <daemon socket> <session id>`, so a
+Every view runs `/abs/path/fleet-central attach --viewer --sock <daemon socket> <session id>`, so a
 view never binds to a name that a new session reused, and never to another daemon.
 Closing a view only detaches. Only `kill`, `rm` or the program's exit ends a session, and
 then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the block.
@@ -296,7 +303,7 @@ fleet-central runs:
 ```
 hc ls --json --label agentproxy.session=<id>          # an open view gives "exists"
 hc run --bg --rm --no-parent --outlive-parent --cwd <session cwd> --name <name> \
-  --label agentproxy.session=<id> -- /abs/fleet-central attach --sock <socket> <id>
+  --label agentproxy.session=<id> -- /abs/fleet-central attach --viewer --sock <socket> <id>
 ```
 
 The terminal is named like the session. If another live hc terminal has that name, it is
@@ -340,7 +347,7 @@ What works: the daemon (`serve --daemon` starts it with no console window; it ke
 running after you close the terminal or the ssh session), `spawn` / `run`, `send`, `text`,
 `wait`, `kill`, `rm`, the HTTP API with the token, `attach` in Windows Terminal or any
 console (raw VT input, size polled every 250 ms), and `--mirror hc` / `open --in hc`
-(herdr-core terminals run `fleet-central.exe attach --sock … ID`). If `hc.exe` is not on the
+(herdr-core terminals run `fleet-central.exe attach --viewer --sock … ID`). If `hc.exe` is not on the
 daemon's `PATH`, pass `--hc-bin`.
 
 Differences from unix:
@@ -375,12 +382,13 @@ rex api call -s <sid> session.focus_block '{"block_id":B}'      # live view, ope
 rex api call -s <sid> block.close '{"block_id":B}'              # dead view (exited, still shown)
 rex api call -s <sid> session.new_window '{"window_label":NAME,"focus":false,"layout":{"block":{
   "flavor":"com.superlogical.terminal.shell","label":"agentproxy:<id>",
-  "options":{"command":["/abs/fleet-central","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
+  "options":{"command":["/abs/fleet-central","attach","--viewer","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
 rex api call session.create '{"label":"agentproxy","initial_windows":[...]}'   # first time
 ```
 
 Mirrors for hc and Rex use the absolute path of the fleet-central binary, because those
-servers have their own `PATH`. Rex closes a block when its program ends, except after a
+servers have their own `PATH`. Mirror and `open` views run `attach --viewer`: a viewer does not
+take the PTY size until you type in it. Rex closes a block when its program ends, except after a
 failure in the first 250 ms (so you can read the error).
 
 ### Rex actions (Lua)

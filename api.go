@@ -282,7 +282,8 @@ func (a *API) Handler(requireToken bool) http.Handler {
 //	text frames = JSON control: {"type":"resize","cols":..,"rows":..}
 //	              server sends {"type":"hello",session}, {"type":"status",...}, {"type":"exit","code":N}
 //
-// Query: replay=<bytes> (default 65536), passive=1 (never resizes), cols, rows.
+// Query: replay=<bytes> (default 65536), passive=1 (never resizes),
+// viewer=1 (background view: owns the size only after it typed), cols, rows.
 func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 	s, err := a.m.Get(r.PathValue("id"))
 	if err != nil {
@@ -294,7 +295,8 @@ func (a *API) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passive := r.URL.Query().Get("passive") == "1"
-	snap, sb, st, aerr := s.Attach(qint(r, "replay", 64*1024), passive, uint16(qint(r, "cols", 0)), uint16(qint(r, "rows", 0)))
+	viewer := r.URL.Query().Get("viewer") == "1"
+	snap, sb, st, aerr := s.AttachViewer(qint(r, "replay", 64*1024), passive, viewer, uint16(qint(r, "cols", 0)), uint16(qint(r, "rows", 0)))
 	hello, _ := json.Marshal(map[string]any{"type": "hello", "session": s.Info()})
 	_ = conn.WriteText(hello)
 	if len(snap) > 0 {

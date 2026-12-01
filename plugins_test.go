@@ -956,7 +956,7 @@ func TestRelativeSockGivesAbsoluteViewerSock(t *testing.T) {
 	t.Cleanup(func() { _ = m.Remove(s.ID) })
 	m.Open(s, []string{"hc"}, true)
 	run := f.find("hc", "run")
-	if run == nil || !strings.Contains(strings.Join(run, " "), "attach --sock "+want+" "+s.ID) {
+	if run == nil || !strings.Contains(strings.Join(run, " "), "attach --viewer --sock "+want+" "+s.ID) {
 		t.Fatalf("hc run %v", run)
 	}
 }
@@ -1002,7 +1002,7 @@ func TestHerdrOpenFallsBackOnOldDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := f.find("herdr", "pane")
-	if f.find("herdr", "tab") == nil || run == nil || !strings.HasSuffix(run[len(run)-1], "attach --sock "+shellQuote(absSockPath())+" s0123456789") {
+	if f.find("herdr", "tab") == nil || run == nil || !strings.HasSuffix(run[len(run)-1], "attach --viewer --sock "+shellQuote(absSockPath())+" s0123456789") {
 		t.Fatalf("calls %v", f.calls)
 	}
 }
@@ -1172,7 +1172,7 @@ func TestOpenHCRunArgv(t *testing.T) {
 	openOne(t, m, s, "hc", false)
 	got := strings.Join(f.find("hc", "run"), " ")
 	want := "hc run --bg --rm --no-parent --outlive-parent --cwd " + testDir + " --name rev --label agentproxy.session=" + s.ID +
-		" -- /bin/ap attach --sock /tmp/ap.sock " + s.ID
+		" -- /bin/ap attach --viewer --sock /tmp/ap.sock " + s.ID
 	if got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}
@@ -1301,7 +1301,7 @@ func TestOpenRexFullSessionIDAndCwd(t *testing.T) {
 	b := req.Layout.Block
 	if req.Label != "rev" || !req.Focus || b.Flavor != rexShellFlavor || b.Label != "agentproxy:"+s.ID ||
 		b.Options.Shell != "none" || b.Options.Cwd != testDir ||
-		strings.Join(b.Options.Command, " ") != "/bin/ap attach --sock /tmp/ap.sock "+s.ID {
+		strings.Join(b.Options.Command, " ") != "/bin/ap attach --viewer --sock /tmp/ap.sock "+s.ID {
 		t.Fatalf("request %s", c[len(c)-1])
 	}
 }

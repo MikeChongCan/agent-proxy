@@ -17,6 +17,11 @@ fleet-central serve --daemon   # new sessions open in hc and in Rex (default --m
 `--mirror` takes `none`, `herdr`, `hc`, `rex`, or a list like `hc,rex`. The default is
 `hc,rex`. A spawn or run can override it with `--mirror` (`--mirror none` for no mirror).
 
+- `run` inside an hc terminal, a Rex block or a herdr pane does not mirror into that same host.
+- A mirror view does not take the PTY size until you type in it.
+- A separate test daemon (own `AGENTPROXY_HOME`, `AGENTPROXY_LISTEN`) needs
+  `AGENTPROXY_MIRROR=none`, or it opens windows in the real hc and Rex.
+
 ## Sessions
 
 ```sh
