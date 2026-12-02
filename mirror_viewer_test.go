@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -157,7 +158,11 @@ func TestSpawnMirrorSkip(t *testing.T) {
 // PATH (that one can be older and not know --viewer).
 func TestHerdrViewUsesDaemonBinary(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "fleet-central"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+	name := "fleet-central"
+	if runtime.GOOS == "windows" {
+		name += ".exe" // LookPath on Windows finds only files with a PATHEXT extension
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
