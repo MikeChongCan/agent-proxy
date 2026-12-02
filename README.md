@@ -32,7 +32,24 @@ session as an equal client and can type into it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MikeChongCan/fleet-central/main/install.sh | sh
-fleet-central serve --daemon --mirror hc,rex   # or: fleet-central serve (foreground, logs to stderr)
+fleet-central serve --daemon   # or: fleet-central serve (foreground, logs to stderr)
+```
+
+New sessions open in hc and in Rex by default (`--mirror hc,rex`). Use `--mirror none`
+(or `AGENTPROXY_MIRROR=none`) to turn this off. A spawn or run can override it with `--mirror`.
+
+* `run` inside an hc terminal, a Rex block or a herdr pane does not mirror into that same host.
+  Your terminal already shows the session there. This also applies to an explicit `--mirror`.
+* A mirror view does not take the PTY size from your terminal. It takes the size only when you
+  type in it, or when no other (non-viewer) terminal is attached. See **Size** below.
+
+These defaults and fixes (default `hc,rex`, `attach --viewer`, the host skip of `run`) apply only
+after you restart the running daemon. `serve --daemon` does not restart a daemon that runs. There
+is no stop command: kill the daemon process, then start it again. All its sessions stop with it,
+so do this when they are done:
+
+```sh
+pkill -f 'fleet-central serve'; fleet-central serve --daemon
 ```
 
 The script gets the right binary for macOS or Linux (arm64, amd64) from
@@ -180,7 +197,10 @@ before the text.
 For tests and special installs, a machine can have `"bin"` (the path of the remote binary: letters,
 digits and `_ . / : + @ ~ -` only (and `\` for a machine with `os` windows), no spaces, quotes or shell characters, no leading `-`; or set
 `AGENTPROXY_REMOTE_BIN` for all machines) and `"env"` (variables set for each remote
-command, for example `AGENTPROXY_HOME` and `AGENTPROXY_LISTEN` for a separate remote daemon).
+command, for example `AGENTPROXY_HOME`, `AGENTPROXY_LISTEN` and `AGENTPROXY_MIRROR=none` for a
+separate remote daemon). Set `AGENTPROXY_MIRROR=none` for a test daemon, or it opens windows in
+your real hc and Rex. Also unset `AGENTPROXY_SOCK`, or set it to a path in the test home. Do this
+for the daemon start and for each later command: `AGENTPROXY_SOCK` overrides `AGENTPROXY_HOME`.
 `machine add NAME --bin PATH --env K=V` writes them. `attach --on` ignores `env`.
 
 ### `status`
@@ -243,7 +263,7 @@ lookup, so `open --in herdr` always makes a new tab. `herdr-open NAME` is the sa
 is sent to the daemon). Exited sessions are rejected. If the running daemon is older and
 has no `open`, restart it (`herdr-open` and `pick --herdr` then fall back to the old way).
 
-Every view runs `/abs/path/fleet-central attach --sock <daemon socket> <session id>`, so a
+Every view runs `/abs/path/fleet-central attach --viewer --sock <daemon socket> <session id>`, so a
 view never binds to a name that a new session reused, and never to another daemon.
 Closing a view only detaches. Only `kill`, `rm` or the program's exit ends a session, and
 then each view ends with it: hc removes the terminal (`--rm`) and Rex closes the block.
@@ -284,7 +304,7 @@ resume command, which lets herdr re-attach the pane after a restore.
 ## herdr-core (`hc`) integration
 
 ```sh
-fleet-central serve --daemon --mirror hc       # every new session opens as an hc terminal
+fleet-central serve --daemon --mirror hc       # only hc (the default is hc,rex)
 fleet-central open rev --in hc                  # or open one session on demand
 ```
 
@@ -293,7 +313,7 @@ fleet-central runs:
 ```
 hc ls --json --label agentproxy.session=<id>          # an open view gives "exists"
 hc run --bg --rm --no-parent --outlive-parent --cwd <session cwd> --name <name> \
-  --label agentproxy.session=<id> -- /abs/fleet-central attach --sock <socket> <id>
+  --label agentproxy.session=<id> -- /abs/fleet-central attach --viewer --sock <socket> <id>
 ```
 
 The terminal is named like the session. If another live hc terminal has that name, it is
@@ -337,7 +357,7 @@ What works: the daemon (`serve --daemon` starts it with no console window; it ke
 running after you close the terminal or the ssh session), `spawn` / `run`, `send`, `text`,
 `wait`, `kill`, `rm`, the HTTP API with the token, `attach` in Windows Terminal or any
 console (raw VT input, size polled every 250 ms), and `--mirror hc` / `open --in hc`
-(herdr-core terminals run `fleet-central.exe attach --sock … ID`). If `hc.exe` is not on the
+(herdr-core terminals run `fleet-central.exe attach --viewer --sock … ID`). If `hc.exe` is not on the
 daemon's `PATH`, pass `--hc-bin`.
 
 Differences from unix:
@@ -354,7 +374,7 @@ Differences from unix:
 ### Rex app: show every session as a Rex window (`--mirror rex`)
 
 ```sh
-fleet-central serve --daemon --mirror hc,rex     # every new session opens in hc AND in Rex
+fleet-central serve --daemon                    # default --mirror hc,rex: every new session opens in hc AND in Rex
 fleet-central spawn --name test-1 --mirror rex -- claude
 ```
 
@@ -372,12 +392,13 @@ rex api call -s <sid> session.focus_block '{"block_id":B}'      # live view, ope
 rex api call -s <sid> block.close '{"block_id":B}'              # dead view (exited, still shown)
 rex api call -s <sid> session.new_window '{"window_label":NAME,"focus":false,"layout":{"block":{
   "flavor":"com.superlogical.terminal.shell","label":"agentproxy:<id>",
-  "options":{"command":["/abs/fleet-central","attach","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
+  "options":{"command":["/abs/fleet-central","attach","--viewer","--sock",S,"<id>"],"shell":"none","cwd":DIR}}}}'
 rex api call session.create '{"label":"agentproxy","initial_windows":[...]}'   # first time
 ```
 
 Mirrors for hc and Rex use the absolute path of the fleet-central binary, because those
-servers have their own `PATH`. Rex closes a block when its program ends, except after a
+servers have their own `PATH`. Mirror and `open` views run `attach --viewer`: a viewer does not
+take the PTY size until you type in it. Rex closes a block when its program ends, except after a
 failure in the first 250 ms (so you can read the error).
 
 ### Rex actions (Lua)
@@ -485,9 +506,10 @@ It writes these only between escape sequences, never inside one, and never `unkn
 ## Behaviour notes
 
 * **Status**: see [Status](#status). `wait --until attention` returns on idle *or* blocked.
-* **Size** (best effort): the PTY has the size of the last client a person typed in. Before
-  anyone types, it has the size of the last client that attached. Passive clients never set
-  the size. The other views show output made for that size until someone types in them.
+* **Size** (best effort): the PTY has the size of the last client a person typed in. If
+  nobody typed, it has the size of the last ordinary client that attached. If only mirror
+  viewers (`attach --viewer`) are attached, it has the size of the last viewer that attached.
+  Passive clients never set the size. The other views show output made for that size until someone types in them.
   Replies a terminal sends on its own (cursor position, device attributes, focus in/out,
   OSC and DCS answers) do not count as typing; arrow keys and all other keys do. Attaching
   nudges a SIGWINCH so full-screen TUIs redraw. `POST /v1/sessions/{id}/resize` sets the size

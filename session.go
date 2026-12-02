@@ -72,6 +72,10 @@ type SpawnOpts struct {
 	Account string `json:"account,omitempty"`
 	// Unset lists environment variables removed from the child.
 	Unset []string `json:"unset,omitempty"`
+	// MirrorSkip lists mirror targets not to open. `run` sends the host it
+	// runs in (hc, rex, herdr): the caller's terminal already shows the
+	// session there.
+	MirrorSkip []string `json:"mirror_skip,omitempty"`
 }
 
 type SessionInfo struct {
@@ -120,11 +124,14 @@ type subMsg struct {
 	status *statusMsg
 }
 
-// sub is one attached client. passive clients never set the PTY size. The
+// sub is one attached client. passive clients never set the PTY size.
+// viewer clients are background views (hc/Rex/herdr mirrors and opens): they
+// take the size only when they typed last or no other candidate exists. The
 // size fields are guarded by Session.mu.
 type sub struct {
 	ch         chan subMsg
 	passive    bool
+	viewer     bool
 	cols, rows uint16
 	attachSeq  uint64
 	typedSeq   uint64
@@ -431,6 +438,11 @@ func (s *Session) dropLocked(sb *sub) {
 // scrollback tail and the status snapshot, so live bytes and events queued
 // after it always come after the snapshot.
 func (s *Session) Attach(replay int, passive bool, cols, rows uint16) ([]byte, *sub, statusMsg, error) {
+	return s.AttachViewer(replay, passive, false, cols, rows)
+}
+
+// AttachViewer is Attach with the viewer mark (a background view).
+func (s *Session) AttachViewer(replay int, passive, viewer bool, cols, rows uint16) ([]byte, *sub, statusMsg, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.ring.Tail(replay)
@@ -439,7 +451,7 @@ func (s *Session) Attach(replay int, passive bool, cols, rows uint16) ([]byte, *
 		return snap, nil, st, errExited
 	}
 	s.seq++
-	sb := &sub{ch: make(chan subMsg, 1024), passive: passive, cols: cols, rows: rows, attachSeq: s.seq}
+	sb := &sub{ch: make(chan subMsg, 1024), passive: passive, viewer: viewer, cols: cols, rows: rows, attachSeq: s.seq}
 	s.subs[sb] = struct{}{}
 	return snap, sb, st, nil
 }
@@ -456,7 +468,10 @@ func (s *Session) Detach(sb *sub) {
 //
 // The PTY size follows the active human (best effort). A candidate is a
 // non-passive subscriber with a size. The owner is the candidate that typed
-// last, or, if no candidate typed, the one that attached last.
+// last, or, if no candidate typed, the one that attached last. In that
+// fallback a non-viewer wins over a viewer (a background hc/Rex/herdr view),
+// so a mirror that opens later does not take the size from the user's
+// terminal.
 
 func (s *Session) reelect() {
 	s.sizeMu.Lock()
@@ -482,7 +497,8 @@ func (s *Session) electSized(nudge bool, from *sub) {
 		if sb.typedSeq > 0 && (typed == nil || sb.typedSeq > typed.typedSeq) {
 			typed = sb
 		}
-		if attached == nil || sb.attachSeq > attached.attachSeq {
+		if attached == nil || (attached.viewer && !sb.viewer) ||
+			(attached.viewer == sb.viewer && sb.attachSeq > attached.attachSeq) {
 			attached = sb
 		}
 	}
@@ -562,7 +578,8 @@ func (s *Session) InputFrom(sb *sub, human bool, write func() error) error {
 
 // isTerminalReply reports whether p holds only replies a terminal sends on
 // its own (not keys a person typed): CPR ESC[n;mR, DA ESC[?…c / ESC[>…c,
-// DSR ESC[…n, focus ESC[I / ESC[O, OSC ESC]…(BEL|ESC\), DCS ESCP…ESC\.
+// DSR ESC[…n, focus ESC[I / ESC[O, kitty keyboard flags ESC[?…u, DECRPM
+// ESC[?…$y / ESC[…$y, OSC ESC]…(BEL|ESC\), DCS ESCP…ESC\.
 // It is a best-effort heuristic.
 func isTerminalReply(p []byte) bool {
 	if len(p) == 0 {
@@ -578,19 +595,27 @@ func isTerminalReply(p []byte) bool {
 			for j < len(p) && p[j] >= 0x30 && p[j] <= 0x3f {
 				j++
 			}
-			if j >= len(p) {
+			k := j
+			for k < len(p) && p[k] >= 0x20 && p[k] <= 0x2f { // intermediate bytes
+				k++
+			}
+			if k >= len(p) {
 				return false
 			}
-			params, final := string(p[i+2:j]), p[j]
+			params, inter, final := string(p[i+2:j]), string(p[j:k]), p[k]
 			switch {
+			case inter == "$" && final == 'y' && decrpmRe.MatchString(params): // DECRPM
+			case inter != "":
+				return false
 			case final == 'R' && cprRe.MatchString(params):
 			case final == 'c' && (strings.HasPrefix(params, "?") || strings.HasPrefix(params, ">")):
 			case final == 'n' && params != "":
 			case (final == 'I' || final == 'O') && params == "":
+			case final == 'u' && kittyFlagsRe.MatchString(params): // kitty keyboard flags; CSI … u without ? is a key
 			default:
 				return false
 			}
-			i = j + 1
+			i = k + 1
 		case ']', 'P':
 			j, end := i+2, -1
 			for ; j < len(p); j++ {
@@ -614,7 +639,11 @@ func isTerminalReply(p []byte) bool {
 	return true
 }
 
-var cprRe = regexp.MustCompile(`^[0-9]+;[0-9]+$`)
+var (
+	cprRe        = regexp.MustCompile(`^[0-9]+;[0-9]+$`)
+	decrpmRe     = regexp.MustCompile(`^\??[0-9]+;[0-9]+$`)
+	kittyFlagsRe = regexp.MustCompile(`^\?[0-9]+$`)
+)
 
 // ---------- input / control ----------
 
@@ -883,6 +912,7 @@ func (m *Manager) Spawn(o SpawnOpts) (*Session, error) {
 	if mirror == "" {
 		mirror = m.cfg.Mirror
 	}
+	mirror = skipTargets(mirror, o.MirrorSkip)
 	if mirror != "" && mirror != "none" {
 		go m.mirror(s, mirror)
 	}

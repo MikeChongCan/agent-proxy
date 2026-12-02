@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,14 +41,14 @@ func usage() {
 	fmt.Fprint(os.Stderr, `fleet-central `+version+` — share live agent terminals between herdr, herdr-core, Rex and you
 
 daemon:
-  fleet-central serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...]
+  fleet-central serve [--listen 127.0.0.1:7777] [--rex ws://127.0.0.1:9000/agents] [--mirror none|herdr|hc|rex|hc,rex...] (default hc,rex)
   fleet-central serve --daemon ...         start in background if not already running
 
 sessions:
   fleet-central run   [--name N] [--cwd D] [--mirror T] -- claude [args]   start + attach here
   fleet-central spawn [--name N] [--cwd D] [--mirror T] -- codex           start in background (prints JSON)
   fleet-central spawn --profile P [--account auto|main|N] [-- extra args]  start a launch profile
-  fleet-central attach [--passive] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
+  fleet-central attach [--passive] [--viewer] [--replay BYTES] [--sock P] NAME|ID              attach (Ctrl-\ detaches)
   fleet-central ls [--json]
   fleet-central send NAME [--submit] [--keys enter,esc] [TEXT...]
   fleet-central text NAME [--lines 50]
@@ -307,7 +308,7 @@ func cmdServe(args []string) error {
 	listen := fs.String("listen", envOr("AGENTPROXY_LISTEN", "127.0.0.1:7777"), "TCP address for the HTTP/WS API (\"\" to disable)")
 	rex := fs.String("rex", os.Getenv("AGENTPROXY_REX_URL"), "Rex WebSocket URL to dial out to (optional)")
 	rexToken := fs.String("rex-token", os.Getenv("AGENTPROXY_REX_TOKEN"), "bearer token sent to Rex (default: fleet-central token)")
-	mirror := fs.String("mirror", envOr("AGENTPROXY_MIRROR", "none"), "auto-open new sessions in: none|herdr|hc|rex, or a list like hc,rex")
+	mirror := fs.String("mirror", envOr("AGENTPROXY_MIRROR", "hc,rex"), "auto-open new sessions in: none|herdr|hc|rex, or a list like hc,rex")
 	scroll := fs.Int("scrollback", 4<<20, "scrollback bytes kept per session")
 	idle := fs.Duration("idle-after", 1500*time.Millisecond, "no output for this long => status idle")
 	herdr := fs.String("herdr-bin", "", "herdr binary (default $HERDR_BIN_PATH or herdr)")
@@ -514,6 +515,21 @@ func requireDaemonFeatures(c *client, o SpawnOpts) error {
 	return nil
 }
 
+// warnMirrorSkip prints one warning when o skips a mirror host and the
+// daemon does not know mirror_skip (an old daemon ignores it). It never fails.
+func warnMirrorSkip(c *client, o SpawnOpts) {
+	if len(o.MirrorSkip) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	h, err := c.health(ctx)
+	if err != nil || slices.Contains(h.Features, "mirror_skip") {
+		return
+	}
+	fmt.Fprintf(errW, "fleet-central: the running daemon is old; restart it to stop duplicate views in %s\n", strings.Join(o.MirrorSkip, ", "))
+}
+
 func (c *client) do(method, path string, body, out any) error {
 	_, err := c.doStatus(context.Background(), method, path, body, out)
 	return err
@@ -573,11 +589,7 @@ func cmdRun(args []string, attach bool) error {
 	sname := fs.String("name", "", "session name")
 	cwd := fs.String("cwd", "", "working directory (default: current dir)")
 	cwdHerdr := fs.Bool("cwd-from-herdr", false, "take cwd from HERDR_PLUGIN_CONTEXT_JSON")
-	def := "none"
-	if !attach {
-		def = ""
-	}
-	mirror := fs.String("mirror", def, "open in: none|herdr|hc|rex, or a list like hc,rex (spawn default: daemon setting)")
+	mirror := fs.String("mirror", "", "open in: none|herdr|hc|rex, or a list like hc,rex (default: daemon setting, hc,rex)")
 	origin := fs.String("origin", "cli", "origin label (herdr-plugin focuses the new herdr tab)")
 	profile := fs.String("profile", "", "launch profile (see: profile ls); the args after -- are added to its command")
 	account := fs.String("account", "", "Claude account: auto|main|N (see: account ls)")
@@ -611,9 +623,14 @@ func cmdRun(args []string, attach bool) error {
 	if attach && pty.IsTerminal(os.Stdout) {
 		o.Cols, o.Rows, _ = pty.GetSize(os.Stdout)
 	}
+	if attach {
+		// this terminal already shows the session in its own host
+		o.MirrorSkip = callerHosts()
+	}
 	if err := requireDaemonFeatures(newClient(), o); err != nil {
 		return err
 	}
+	warnMirrorSkip(newClient(), o)
 	var info SessionInfo
 	if err := newClient().do("POST", "/v1/sessions", o, &info); err != nil {
 		return err
@@ -621,7 +638,21 @@ func cmdRun(args []string, attach bool) error {
 	if !attach {
 		return printJSON(info)
 	}
-	return attachSession(info.ID, 0, false, true, false)
+	return attachSession(info.ID, 0, false, false, true, false)
+}
+
+// callerHosts lists the mirror hosts this process runs in: an hc terminal,
+// a Rex block or a herdr pane.
+func callerHosts() []string {
+	var out []string
+	for _, h := range []struct{ env, target string }{
+		{"HC_TERMINAL_ID", "hc"}, {"REX_BLOCK", "rex"}, {"HERDR_PANE_ID", "herdr"},
+	} {
+		if os.Getenv(h.env) != "" {
+			out = append(out, h.target)
+		}
+	}
+	return out
 }
 
 type multiFlag []string
@@ -674,6 +705,7 @@ func cwdFromHerdrContext() string {
 func cmdAttach(args []string) error {
 	fs := flag.NewFlagSet("attach", flag.ExitOnError)
 	passive := fs.Bool("passive", false, "never resize the session (viewer)")
+	viewer := fs.Bool("viewer", false, "background view (hc/Rex/herdr mirror): take the size only after you type here")
 	replay := fs.Int("replay", 64*1024, "scrollback bytes to replay")
 	noDetach := fs.Bool("no-detach-key", false, "pass Ctrl-\\ through to the program")
 	osc := fs.Bool("osc-status", false, "emit OSC 7501 status (auto inside herdr-core)")
@@ -685,10 +717,10 @@ func cmdAttach(args []string) error {
 	if fs.NArg() != 1 {
 		return errors.New("usage: fleet-central attach NAME")
 	}
-	return attachSession(fs.Arg(0), *replay, *passive, !*noDetach, *osc)
+	return attachSession(fs.Arg(0), *replay, *passive, *viewer, !*noDetach, *osc)
 }
 
-func attachSession(name string, replay int, passive, detachKey, osc bool) error {
+func attachSession(name string, replay int, passive, viewer, detachKey, osc bool) error {
 	conn, err := net.Dial("unix", sockPath())
 	if err != nil {
 		return fmt.Errorf("daemon not reachable: %w", err)
@@ -700,6 +732,9 @@ func attachSession(name string, replay int, passive, detachKey, osc bool) error 
 	tty := pty.IsTerminal(os.Stdin) && pty.IsTerminal(os.Stdout)
 	if passive || !tty {
 		q.Set("passive", "1")
+	}
+	if viewer {
+		q.Set("viewer", "1")
 	}
 	if tty {
 		if c, r, err := pty.GetSize(os.Stdout); err == nil {
@@ -1049,5 +1084,5 @@ func cmdPick(args []string) error {
 	if *toHerdr {
 		return openHerdr(s.ID)
 	}
-	return attachSession(s.ID, 64*1024, false, true, false)
+	return attachSession(s.ID, 64*1024, false, false, true, false)
 }

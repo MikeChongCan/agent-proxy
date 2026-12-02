@@ -808,7 +808,9 @@ func TestSizeTerminalRepliesNoOwnership(t *testing.T) {
 		"\x1b[12;40R": true, "\x1b[?62;22c": true, "\x1b[>1;10;0c": true, "\x1b[0n": true, "\x1b[I": true, "\x1b[O": true,
 		"\x1b]11;rgb:0000/0000/0000\x07": true, "\x1b]10;rgb:ffff/ffff/ffff\x1b\\": true, "\x1bP>|xterm\x1b\\": true,
 		"\x1b[I\x1b[12;1R": true,
-		"a":                false, "\x1b[A": false, "\r": false, "\x1b[12;40Rx": false, "": false, "\x1b": false, "\x1b[3~": false,
+		"\x1b[?1u":         true, "\x1b[?31u": true, "\x1b[?2026;2$y": true, "\x1b[4;1$y": true, "\x1b[?1u\x1b[?2004;1$y": true,
+		"\x1b[97u": false, "\x1b[97;5u": false, "\x1b[?u": false, "\x1b[?1;2u": false, "\x1b[?2026$y": false, "\x1b[1;2#y": false, "\x1b[?1$": false,
+		"a": false, "\x1b[A": false, "\r": false, "\x1b[12;40Rx": false, "": false, "\x1b": false, "\x1b[3~": false,
 	} {
 		if got := isTerminalReply([]byte(in)); got != reply {
 			t.Errorf("isTerminalReply(%q) = %v", in, got)
@@ -956,7 +958,7 @@ func TestRelativeSockGivesAbsoluteViewerSock(t *testing.T) {
 	t.Cleanup(func() { _ = m.Remove(s.ID) })
 	m.Open(s, []string{"hc"}, true)
 	run := f.find("hc", "run")
-	if run == nil || !strings.Contains(strings.Join(run, " "), "attach --sock "+want+" "+s.ID) {
+	if run == nil || !strings.Contains(strings.Join(run, " "), "attach --viewer --sock "+want+" "+s.ID) {
 		t.Fatalf("hc run %v", run)
 	}
 }
@@ -1002,7 +1004,7 @@ func TestHerdrOpenFallsBackOnOldDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := f.find("herdr", "pane")
-	if f.find("herdr", "tab") == nil || run == nil || !strings.HasSuffix(run[len(run)-1], "attach --sock "+shellQuote(absSockPath())+" s0123456789") {
+	if f.find("herdr", "tab") == nil || run == nil || run[len(run)-1] != shellJoin(viewerArgv(selfPath(), absSockPath(), "s0123456789")) {
 		t.Fatalf("calls %v", f.calls)
 	}
 }
@@ -1172,7 +1174,7 @@ func TestOpenHCRunArgv(t *testing.T) {
 	openOne(t, m, s, "hc", false)
 	got := strings.Join(f.find("hc", "run"), " ")
 	want := "hc run --bg --rm --no-parent --outlive-parent --cwd " + testDir + " --name rev --label agentproxy.session=" + s.ID +
-		" -- /bin/ap attach --sock /tmp/ap.sock " + s.ID
+		" -- /bin/ap attach --viewer --sock /tmp/ap.sock " + s.ID
 	if got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}
@@ -1301,7 +1303,7 @@ func TestOpenRexFullSessionIDAndCwd(t *testing.T) {
 	b := req.Layout.Block
 	if req.Label != "rev" || !req.Focus || b.Flavor != rexShellFlavor || b.Label != "agentproxy:"+s.ID ||
 		b.Options.Shell != "none" || b.Options.Cwd != testDir ||
-		strings.Join(b.Options.Command, " ") != "/bin/ap attach --sock /tmp/ap.sock "+s.ID {
+		strings.Join(b.Options.Command, " ") != "/bin/ap attach --viewer --sock /tmp/ap.sock "+s.ID {
 		t.Fatalf("request %s", c[len(c)-1])
 	}
 }
